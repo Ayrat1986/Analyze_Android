@@ -1,12 +1,12 @@
 /* File: app/src/main/assets/ui/mobile.css */
-/* Version: v30.2 */
+/* Version: v30.3 */
 /* Date: 2026-12-17 */
 
-/* --- Общие стили v30.2 (ПК + смартфон) --- */
+/* --- Общие стили v30.3 (ПК + смартфон) --- */
 .session-banner {
-  padding: 12px 14px;
+  padding: 11px 14px;
   border-radius: 8px;
-  margin-bottom: 12px;
+  margin-bottom: 0;
   border: 1px solid var(--border, #33302b);
   display: flex;
   flex-direction: column;
@@ -33,38 +33,82 @@
 .session-meta {
   color: #d6d3ce;
   font-size: 12px;
+  line-height: 1.4;
+  word-break: break-word;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 
 .kpi-grid-6 {
-  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(165px, 1fr));
 }
 
+/* Таблица двойного среза (Без лагов vs Все / Индекс) */
+#dual-slice-card {
+  margin-bottom: 0 !important;
+}
+#dual-slice-card table {
+  display: table;
+  width: 100%;
+  min-width: 100%;
+}
+#dual-slice-card td:first-child,
+#dual-slice-card th:first-child {
+  white-space: normal;
+  min-width: 112px;
+}
+#dual-slice-card td.num {
+  color: #e6e3de;
+}
+#dual-slice-card tbody tr:last-child td {
+  border-bottom: none;
+}
+
+/* Плашки 4 контуров с поддержкой подписи "все: ..." в v30.3 */
 .contour-pills {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 8px;
-  margin-bottom: 12px;
+  margin-bottom: 0;
 }
 .contour-pill {
   background: #1f1d1a;
   border: 1px solid #33302b;
   border-radius: 8px;
-  padding: 8px 10px;
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 6px;
+  padding: 8px 11px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-areas:
+    "label val"
+    "sub sub";
+  align-items: baseline;
+  column-gap: 8px;
+  row-gap: 2px;
+  min-width: 0;
 }
 .contour-pill .c-label {
+  grid-area: label;
   font-size: 11px;
   color: #9e9b95;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .contour-pill .c-val {
+  grid-area: val;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-weight: 700;
   font-size: 15px;
   color: #fff;
+  font-variant-numeric: tabular-nums;
+}
+.contour-pill .kpi-sub {
+  grid-area: sub;
+  text-align: right;
+  font-size: 10.5px;
+  margin-top: 0;
+  color: #8b8987;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-variant-numeric: tabular-nums;
 }
 
 .toolbar-wrap {
@@ -87,6 +131,7 @@
   align-items: center;
   gap: 4px;
   flex-shrink: 0;
+  width: 36px;
 }
 .eval-badge {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -96,15 +141,18 @@
   background: #2b2926;
   border: 1px solid #44403a;
   border-radius: 4px;
-  padding: 2px 4px;
-  min-width: 34px;
+  padding: 2px 3px;
+  width: 100%;
   text-align: center;
+  font-variant-numeric: tabular-nums;
 }
 
-.board-wrap {
+.board-wrap,
+.board-wrap svg {
   touch-action: none;
   user-select: none;
   -webkit-user-select: none;
+  -webkit-touch-callout: none;
 }
 
 .sf-lines-box {
@@ -120,12 +168,13 @@
   display: flex;
   align-items: flex-start;
   gap: 8px;
-  padding: 5px 6px;
+  padding: 6px 7px;
   border-radius: 4px;
   background: #1f1d1a;
   cursor: pointer;
   font-size: 12px;
   border: 1px solid transparent;
+  touch-action: manipulation;
 }
 .sf-line-row:hover {
   border-color: #629924;
@@ -135,6 +184,7 @@
   font-weight: 700;
   min-width: 46px;
   color: #26c2a3;
+  font-variant-numeric: tabular-nums;
 }
 .sf-pv {
   color: #e2dfda;
@@ -152,25 +202,34 @@
   display: flex;
   flex-direction: column;
   gap: 4px;
+  min-width: 0;
 }
 .spar-board-col {
   display: flex;
   flex-direction: column;
   align-items: center;
   gap: 6px;
+  min-width: 0;
 }
 .spar-clock-bar {
   width: 100%;
-  max-width: 420px;
+  max-width: 440px;
   display: flex;
   justify-content: space-between;
   align-items: center;
+  gap: 8px;
   padding: 6px 10px;
   background: #1c1b18;
   border: 1px solid #33302b;
   border-radius: 6px;
   font-size: 13px;
   color: #d6d3ce;
+}
+.spar-clock-bar > span:first-child {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .spar-clock {
   font-size: 18px;
@@ -180,6 +239,7 @@
   background: #2b2926;
   color: #bababa;
   user-select: none;
+  flex-shrink: 0;
 }
 .spar-clock.active {
   background: #629924;
@@ -197,6 +257,7 @@
   padding: 8px;
   max-height: 140px;
   overflow-y: auto;
+  overscroll-behavior-y: contain;
   display: flex;
   flex-wrap: wrap;
   gap: 4px;
@@ -204,12 +265,13 @@
   font-size: 12px;
 }
 .move-chip {
-  padding: 2px 6px;
+  padding: 3px 6px;
   border-radius: 4px;
   background: #24221e;
   color: #dad7d2;
   cursor: pointer;
   border: 1px solid transparent;
+  touch-action: manipulation;
 }
 .move-chip.active {
   background: #629924;
@@ -248,6 +310,13 @@
   display: flex;
   justify-content: space-between;
   align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.spar-stat b {
+  color: #fff;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-variant-numeric: tabular-nums;
 }
 
 /* --- Адаптация под экран смартфона --- */
@@ -262,6 +331,7 @@
     display: flex;
     flex-direction: column;
     height: 100vh;
+    height: 100dvh;
     width: 100vw;
     overflow: hidden;
   }
@@ -295,20 +365,27 @@
 
   .brand-info {
     display: flex;
-    align-items: center;
-    gap: 6px;
-    max-width: 68%;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 2px;
+    flex: 1 1 auto;
+    min-width: 0;
+    max-width: none;
     overflow: hidden;
   }
 
   .blade-badge {
     font-size: 12px;
-    padding: 4px 8px;
+    padding: 3px 8px;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
     white-space: nowrap;
   }
 
   .meta-stamp {
-    font-size: 10px;
+    font-size: 10.5px;
+    max-width: 100%;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -318,6 +395,7 @@
     display: flex;
     align-items: center;
     gap: 6px;
+    flex-shrink: 0;
     margin-left: auto;
   }
 
@@ -326,7 +404,7 @@
   }
 
   #btn-refresh {
-    padding: 5px 10px;
+    padding: 6px 10px;
     font-size: 12px;
     white-space: nowrap;
   }
@@ -357,7 +435,12 @@
     overflow-y: auto;
     overflow-x: hidden;
     -webkit-overflow-scrolling: touch;
-    padding: 10px 10px 84px 10px !important;
+    overscroll-behavior-y: contain;
+    padding: 10px 10px calc(78px + env(safe-area-inset-bottom, 0px)) 10px !important;
+  }
+
+  .tab-view {
+    gap: 10px !important;
   }
 
   /* Нижняя навигационная панель с горизонтальным скроллом всех вкладок */
@@ -368,10 +451,9 @@
     right: 0;
     bottom: 0;
     width: 100% !important;
-    height: 64px !important;
+    height: auto !important;
     min-height: 64px !important;
-    max-height: 64px !important;
-    padding: 4px 6px env(safe-area-inset-bottom, 4px) 6px !important;
+    padding: 5px 6px calc(5px + env(safe-area-inset-bottom, 0px)) 6px !important;
     display: flex !important;
     flex-direction: row !important;
     align-items: center !important;
@@ -383,7 +465,7 @@
     overflow-x: auto !important;
     overflow-y: hidden !important;
     scrollbar-width: none;
-    z-index: 9999 !important;
+    z-index: 900 !important;
     pointer-events: auto !important;
   }
   .sidebar::-webkit-scrollbar {
@@ -396,6 +478,7 @@
     align-items: center !important;
     gap: 4px !important;
     width: auto !important;
+    padding: 0 !important;
     flex-shrink: 0 !important;
   }
 
@@ -416,6 +499,15 @@
     flex-shrink: 0 !important;
     touch-action: manipulation;
     cursor: pointer;
+    box-shadow: none !important;
+  }
+
+  .sidebar .nav-btn span:last-child {
+    opacity: 1 !important;
+  }
+
+  .sidebar .nav-btn.active {
+    box-shadow: inset 0 -2px 0 var(--green, #629924) !important;
   }
 
   .sidebar .nav-btn .nav-icon {
@@ -423,8 +515,21 @@
     margin: 0 0 2px 0 !important;
   }
 
+  /* Компактная 2-колоночная сетка KPI на смартфоне */
   .kpi-grid,
   .kpi-grid-6,
+  #time-summary.grid-3 {
+    display: grid !important;
+    grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+    gap: 8px !important;
+  }
+
+  #drawer-body .grid-3 {
+    display: grid !important;
+    grid-template-columns: repeat(3, minmax(0, 1fr)) !important;
+    gap: 6px !important;
+  }
+
   .grid-2,
   .grid-3 {
     display: flex !important;
@@ -432,8 +537,26 @@
     gap: 10px !important;
   }
 
+  .kpi-card {
+    padding: 10px 11px !important;
+  }
+
+  .kpi-label {
+    font-size: 11px !important;
+  }
+
+  .kpi-value {
+    font-size: 20px !important;
+  }
+
+  .kpi-sub {
+    font-size: 10.5px !important;
+    line-height: 1.25 !important;
+  }
+
   .contour-pills {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px;
   }
 
   .card {
@@ -444,7 +567,28 @@
   .card-title {
     flex-wrap: wrap;
     gap: 6px;
-    font-size: 13px;
+    font-size: 12.5px;
+    margin-bottom: 10px;
+  }
+
+  #dual-slice-card th,
+  #dual-slice-card td {
+    padding: 6px 5px;
+    font-size: 11px;
+  }
+
+  .btn {
+    padding: 7px 10px;
+  }
+
+  .spar-controls-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+  .field-box .btn {
+    width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   .trainer-layout {
@@ -459,18 +603,33 @@
     gap: 6px;
   }
 
+  /* Точный расчёт под ширину экрана с учётом паддингов карточки (44px) и eval-bar (42px) */
   .board-wrap {
-    width: min(82vw, 352px) !important;
-    height: min(82vw, 352px) !important;
+    width: min(calc(100vw - 90px), 352px) !important;
+    height: min(calc(100vw - 90px), 352px) !important;
   }
 
   .spar-board-col .board-wrap {
-    width: min(90vw, 368px) !important;
-    height: min(90vw, 368px) !important;
+    width: min(calc(100vw - 48px), 380px) !important;
+    height: min(calc(100vw - 48px), 380px) !important;
   }
 
   .spar-clock-bar {
-    max-width: min(90vw, 368px);
+    max-width: min(calc(100vw - 48px), 380px);
+  }
+
+  .deck-pill {
+    min-width: 34px;
+    height: 32px;
+  }
+
+  .move-chip {
+    padding: 4px 7px;
+  }
+
+  .spar-stat {
+    font-size: 11.5px;
+    padding: 6px 7px;
   }
 
   table {
@@ -480,9 +639,14 @@
     font-size: 12px;
   }
 
+  .drawer-backdrop {
+    z-index: 950 !important;
+  }
+
   .drawer {
     width: 100vw !important;
     max-width: 100vw !important;
-    z-index: 10000 !important;
+    z-index: 1000 !important;
+    padding: 16px 14px calc(24px + env(safe-area-inset-bottom, 0px)) 14px;
   }
 }

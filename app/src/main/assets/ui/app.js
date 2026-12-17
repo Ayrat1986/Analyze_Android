@@ -1,5 +1,5 @@
 // File: app/src/main/assets/ui/app.js
-// Version: v30.2
+// Version: v30.4
 // Date: 2026-12-17
 
 import { Chessboard, FEN, COLOR, INPUT_EVENT_TYPE } from "./vendor/cm-chessboard/Chessboard.js";
@@ -44,6 +44,65 @@ function escapeHtml(val) {
     .replace(/'/g, "&#39;");
 }
 
+function formatSigned(val) {
+  const num = Number(val);
+  if (val === undefined || val === null || val === "" || Number.isNaN(num)) return "—";
+  return `${num > 0 ? "+" : ""}${num}`;
+}
+
+function formatPctOrDash(val) {
+  if (val === undefined || val === null || val === "") return "—";
+  return `${val}%`;
+}
+
+function formatFreezeDisplay(obj, kind) {
+  if (!obj) return "0 с";
+  if (kind === "session") {
+    if (obj.max_move_freeze_display) return String(obj.max_move_freeze_display);
+    const full = obj.max_move_freeze_sec ?? 0;
+    if (obj.max_move_excess_sec !== undefined && obj.max_move_excess_sec !== null) {
+      return `${full} с (сверх мед. ${obj.max_move_excess_sec} с)`;
+    }
+    return `${full} с`;
+  }
+  if (obj.max_freeze_display) return String(obj.max_freeze_display);
+  const full = obj.max_freeze_sec ?? 0;
+  if (obj.max_freeze_excess_sec !== undefined && obj.max_freeze_excess_sec !== null) {
+    return `${full} с (сверх мед. ${obj.max_freeze_excess_sec} с)`;
+  }
+  return `${full} с`;
+}
+
+function getWindowSlices(snap) {
+  const nAll = snap.n_games_all ?? snap.all?.n_games ?? snap.n_games ?? 0;
+  const nClean = snap.n_games_clean ?? snap.n_games ?? 0;
+  const nLag = snap.n_games_lag ?? snap.time?.lag_games ?? Math.max(0, nAll - nClean);
+  const hasExplicitClean = Boolean(snap.clean && Object.keys(snap.clean).length);
+  const clean = hasExplicitClean
+    ? snap.clean
+    : {
+        n_games: snap.n_games ?? 0,
+        kpi: snap.kpi || {},
+        contours: snap.contours || {},
+        acpl_band: snap.acpl_band || {},
+        middlegame: snap.middlegame || {},
+        psychology: snap.psychology || {},
+        avg_move_time: snap.time?.avg_move_time,
+        timeout_count: undefined,
+        timeout_plus3_count: undefined,
+        timeout_pct: undefined,
+      };
+  const all = snap.all && Object.keys(snap.all).length ? snap.all : null;
+  return {
+    clean,
+    all,
+    nClean,
+    nAll,
+    nLag,
+    isFallback: Boolean(snap.clean_is_fallback),
+  };
+}
+
 function unwrapGlobal(val, fallback) {
   if (val && typeof val === "object" && val.data !== undefined) return val.data;
   return val !== undefined && val !== null ? val : fallback;
@@ -59,7 +118,7 @@ function safeJsonParse(raw, fallback) {
   }
 }
 
-// Совместимые обёртки для разных версий chess.min.js
+// Совместимые обёртки для разных версий chess.min.js (0.x и 1.x)
 function createChess(fen) {
   if (!window.Chess) return null;
   try {
@@ -69,11 +128,23 @@ function createChess(fen) {
   }
 }
 
+function moveSafe(c, moveInput) {
+  if (!c) return null;
+  try {
+    return c.move(moveInput) || null;
+  } catch (_) {
+    return null;
+  }
+}
+
 function loadPgnSafe(c, pgn) {
   if (!c || !pgn) return false;
   try {
-    if (typeof c.load_pgn === "function") return c.load_pgn(pgn, { sloppy: true });
-    if (typeof c.loadPgn === "function") return c.loadPgn(pgn);
+    if (typeof c.load_pgn === "function") return Boolean(c.load_pgn(pgn, { sloppy: true }));
+    if (typeof c.loadPgn === "function") {
+      c.loadPgn(pgn);
+      return c.history().length > 0;
+    }
   } catch (_) {}
   return false;
 }
@@ -98,23 +169,36 @@ function normalizeUciWithChess(fen, moveStr) {
   if (/^[a-h][1-8][a-h][1-8][qrbnQRBN]?$/.test(trimmed)) return trimmed.toLowerCase();
   const c = createChess(fen);
   if (c) {
-    try {
-      const mv = c.move(trimmed);
-      if (mv) return `${mv.from}${mv.to}${mv.promotion || ""}`;
-    } catch (_) {}
+    const mv = moveSafe(c, trimmed);
+    if (mv) return `${mv.from}${mv.to}${mv.promotion || ""}`;
   }
   return trimmed;
+}
+
+function normalizeTask(t) {
+  return {
+    ...t,
+    played_uci: normalizeUciWithChess(t.fen, t.played_uci),
+    best_uci: normalizeUciWithChess(t.fen, t.best_uci),
+  };
+}
+
+function isSpecialChessMove(mv) {
+  return Boolean(mv && (mv.promotion || (mv.flags && /[kqep]/.test(mv.flags))));
 }
 
 const state = {
   activeTab: "overview",
   activeWindow: "1d",
+  windowReqSeq: 0,
+  drawerSeq: 0,
   windowsCache: {},
   globals: { coach: {}, openings: [], progress: { blocks: [] }, opponents: { rating_buckets: [] } },
   dailyDeck: [],
   deck: [],
   deckFilterLabel: null,
   taskIdx: 0,
+  taskSeq: 0,
   trainerMode: "B",
   taskStartMs: 0,
   timerHandle: null,
@@ -134,6 +218,8 @@ const state = {
   rev: {
     board: null,
     game: null,
+    gameSeq: 0,
+    sfSeq: 0,
     blunders: [],
     plies: [],
     plyIdx: 0,
@@ -181,7 +267,9 @@ function playSound(name) {
 
 function playBeepFallback(name) {
   try {
-    const ctx = new (window.AudioContext || window.webkitAudioContext)();
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
     const osc = ctx.createOscillator();
     const gain = ctx.createGain();
     osc.frequency.value = name === "success" ? 660 : name === "error" ? 190 : 340;
@@ -197,13 +285,18 @@ function api() {
   return window.pywebview && window.pywebview.api ? window.pywebview.api : null;
 }
 
-function createBoardInstance(elId) {
+function createBoardInstance(elId, styleOverrides = {}) {
   const el = document.getElementById(elId);
-  if (!el || !Chessboard) return null;
+  if (!el || typeof Chessboard === "undefined") return null;
   return new Chessboard(el, {
     position: FEN.start,
     assetsUrl: "./vendor/cm-chessboard/",
-    style: { cssClass: "default", showCoordinates: true, borderType: "thin" },
+    style: {
+      cssClass: "default",
+      showCoordinates: true,
+      borderType: "thin",
+      ...styleOverrides,
+    },
     extensions: [{ class: Arrows }, { class: Markers }],
   });
 }
@@ -219,6 +312,25 @@ function drawArrow(board, uci, type) {
   board.addArrow(type, uci.slice(0, 2), uci.slice(2, 4));
 }
 
+function resizeChartsForTab(tabName) {
+  const map = {
+    overview: ["radar"],
+    progress: ["progress"],
+    middlegame: ["mg"],
+    psychology: ["patterns"],
+    review: ["revEval"],
+  };
+  const keys = map[tabName];
+  if (!keys) return;
+  requestAnimationFrame(() => {
+    keys.forEach((k) => {
+      try {
+        state.charts[k]?.resize();
+      } catch (_) {}
+    });
+  });
+}
+
 function switchTab(tabName) {
   state.activeTab = tabName;
   document.querySelectorAll(".nav-btn[data-tab]").forEach((b) => {
@@ -231,7 +343,7 @@ function switchTab(tabName) {
   if (tabName === "review") {
     ensureReviewBoard();
     if (state.rev.plies.length) {
-      requestAnimationFrame(() => renderReviewPly(state.rev.plyIdx));
+      requestAnimationFrame(() => renderReviewPly(state.rev.plyIdx, false));
     }
   } else if (tabName === "sparring") {
     ensureSparringBoard();
@@ -239,6 +351,8 @@ function switchTab(tabName) {
   } else if (tabName === "trainer" && state.board && state.currentFen) {
     requestAnimationFrame(() => state.board.setPosition(state.currentFen, false));
   }
+
+  resizeChartsForTab(tabName);
 }
 
 // Аппаратная кнопка «Назад» на Android (вызывается из MainActivity.kt)
@@ -273,11 +387,7 @@ async function loadAllData(preserveTrainerTask) {
     opponents: unwrapGlobal(opponentsGlobal, { rating_buckets: [] }),
   };
 
-  state.dailyDeck = (deck || []).map((t) => ({
-    ...t,
-    played_uci: normalizeUciWithChess(t.fen, t.played_uci),
-    best_uci: normalizeUciWithChess(t.fen, t.best_uci),
-  }));
+  state.dailyDeck = (deck || []).map(normalizeTask);
 
   if (!preserveTrainerTask || !state.deck.length) {
     if (!state.deckFilterLabel) {
@@ -310,9 +420,16 @@ async function bootstrap() {
     if (dbGrp) dbGrp.style.display = "flex";
   }
 
-  state.board = createBoardInstance("trainer-board");
+  state.board = createBoardInstance("trainer-board", { animationDuration: 150 });
   bindEvents();
-  await loadAllData(false);
+  try {
+    await loadAllData(false);
+  } catch (err) {
+    const alertsBox = document.getElementById("alerts-box");
+    if (alertsBox) {
+      alertsBox.innerHTML = `<div class="alert-item danger">Ошибка загрузки данных: ${escapeHtml(err?.message || err)}</div>`;
+    }
+  }
 
   if (state.deck.length === 0) {
     document.getElementById("trainer-header").textContent = "Колода пуста — нажмите «↻ Новая колода»";
@@ -337,13 +454,100 @@ function renderSessionBanner(sess) {
     return;
   }
   const activeTxt = sess.active ? "АКТИВНА" : `пауза ${sess.idle_min} мин`;
+  const freezeTxt = formatFreezeDisplay(sess, "session");
   metaEl.textContent =
     `Сессия: ${sess.games} парт. (${activeTxt}) • Лаги: ${sess.lag_games} (${sess.lag_pct}%) • ` +
-    `Ср. лаг: ${sess.avg_lag_sec} с (пик ${sess.max_move_freeze_sec} с) • Флаги: ${sess.timeouts} (+3.0: ${sess.timeouts_plus3})`;
+    `Ср. лаг: ${sess.avg_lag_sec} с • Пик: ${freezeTxt} • Флаги: ${sess.timeouts} (+3.0: ${sess.timeouts_plus3})`;
+}
+
+function renderDualSliceCard(slices, winKey) {
+  const card = document.getElementById("dual-slice-card");
+  const tbody = document.getElementById("dual-slice-tbody");
+  const countsEl = document.getElementById("dual-slice-counts");
+  const fallbackEl = document.getElementById("overview-fallback-note");
+  const colCleanEl = document.getElementById("dual-col-clean");
+  const colAllEl = document.getElementById("dual-col-all");
+  if (!card || !tbody) return;
+
+  const { clean, all, nClean, nAll, nLag, isFallback } = slices;
+  if (!all || nAll === 0) {
+    card.style.display = "none";
+    return;
+  }
+  card.style.display = "block";
+
+  if (countsEl) {
+    countsEl.textContent = `${WIN_LABELS[winKey] || winKey}: ${nClean} чист. • ${nLag} лаг • ${nAll} все`;
+  }
+  if (colCleanEl) {
+    colCleanEl.textContent = isFallback ? `Без лагов (fallback: ${nAll})` : `Без лагов (${nClean})`;
+  }
+  if (colAllEl) {
+    colAllEl.textContent = `Все / Индекс (${nAll})`;
+  }
+  if (fallbackEl) {
+    if (isFallback) {
+      fallbackEl.style.display = "block";
+      fallbackEl.textContent =
+        `⚠️ В окне нет чистых партий без лага (${nLag} из ${nAll} с лагом) — срез «Без лагов» подставлен из всех партий.`;
+    } else {
+      fallbackEl.style.display = "none";
+    }
+  }
+
+  const ck = clean.kpi || {};
+  const ak = all.kpi || {};
+  const cc = clean.contours || {};
+  const ac = all.contours || {};
+  const cb = clean.acpl_band || {};
+  const ab = all.acpl_band || {};
+  const cm = clean.middlegame || {};
+  const am = all.middlegame || {};
+  const cp = clean.psychology || {};
+  const ap = all.psychology || {};
+
+  const cTime = clean.avg_move_time !== undefined && clean.avg_move_time !== null ? `${clean.avg_move_time} с` : "—";
+  const aTime = all.avg_move_time !== undefined && all.avg_move_time !== null ? `${all.avg_move_time} с` : "—";
+  const cFlags = clean.timeout_count !== undefined && clean.timeout_count !== null
+    ? `${clean.timeout_count} (+3.0: ${clean.timeout_plus3_count ?? 0})`
+    : "—";
+  const aFlags = all.timeout_count !== undefined && all.timeout_count !== null
+    ? `${all.timeout_count} (+3.0: ${all.timeout_plus3_count ?? 0})`
+    : "—";
+
+  const rows = [
+    ["Партии", isFallback ? `0 чист. (расчёт по ${clean.n_games ?? nAll})` : `${nClean}`, `${nAll} (лаг: ${nLag})`],
+    ["Клинок", ck.blade || "—", ak.blade || "—"],
+    ["Дом. рейтинг", ck.home_rating ?? "—", ak.home_rating ?? "—"],
+    ["CombR (Δ)", `${ck.combr ?? "—"} (${formatSigned(ck.delta)})`, `${ak.combr ?? "—"} (${formatSigned(ak.delta)})`],
+    ["Performance", ck.perf ?? "—", ak.perf ?? "—"],
+    ["Очки %", formatPctOrDash(ck.win_pct), formatPctOrDash(ak.win_pct)],
+    ["ACPL мед. / ср.", `${ck.acpl_median ?? "—"} / ${ck.acpl_avg ?? "—"}`, `${ak.acpl_median ?? "—"} / ${ak.acpl_avg ?? "—"}`],
+    ["StdDev ACPL", cb.std ?? "—", ab.std ?? "—"],
+    ["Темп (с/ход)", cTime, aTime],
+    ["Охотник (индекс / %)", `${cc.hunter_index ?? "—"} (${formatPctOrDash(cc.hunter_pct)})`, `${ac.hunter_index ?? "—"} (${formatPctOrDash(ac.hunter_pct)})`],
+    ["GameR / SpeedR", `${cc.game_r ?? "—"} / ${cc.speed_r ?? "—"}`, `${ac.game_r ?? "—"} / ${ac.speed_r ?? "—"}`],
+    ["AggrR / StateR", `${cc.aggr_r ?? "—"} / ${cc.state_r ?? "—"}`, `${ac.aggr_r ?? "—"} / ${ac.state_r ?? "—"}`],
+    ["Слив +3.0% / Каскад%", `${formatPctOrDash(cm.sliv_plus3_pct)} / ${formatPctOrDash(cp.cascade_pct)}`, `${formatPctOrDash(am.sliv_plus3_pct)} / ${formatPctOrDash(ap.cascade_pct)}`],
+    ["Флаги (просрочки)", cFlags, aFlags],
+  ];
+
+  tbody.innerHTML = rows
+    .map(
+      ([label, cleanVal, allVal]) => `<tr>
+        <td>${escapeHtml(label)}</td>
+        <td class="num mono">${escapeHtml(cleanVal)}</td>
+        <td class="num mono">${escapeHtml(allVal)}</td>
+      </tr>`
+    )
+    .join("");
 }
 
 async function selectWindow(winKey) {
   state.activeWindow = winKey;
+  state.windowReqSeq += 1;
+  const reqSeq = state.windowReqSeq;
+
   document.querySelectorAll(".seg-btn").forEach((b) => {
     b.classList.toggle("active", b.dataset.win === winKey);
   });
@@ -354,103 +558,174 @@ async function selectWindow(winKey) {
       document.getElementById("alerts-box").innerHTML =
         `<div class="alert-item danger">Несовпадение версии схемы (${escapeHtml(snap.schema_version)} ≠ ${EXPECTED_SCHEMA}). Нажмите «Обновить».</div>`;
     } else {
-      const kpi = snap.kpi || {};
-      const contours = snap.contours || {};
-      const band = snap.acpl_band || {};
+      const slices = getWindowSlices(snap);
+      const { clean, all, nClean, nAll, isFallback } = slices;
+      const kpi = clean.kpi || {};
+      const allKpi = all?.kpi || null;
+      const contours = clean.contours || {};
+      const allContours = all?.contours || null;
+      const band = clean.acpl_band || {};
+      const allBand = all?.acpl_band || null;
+      const winTitle = WIN_LABELS[winKey] || winKey;
 
       document.getElementById("blade-badge").textContent = kpi.blade || "⚔️ Форма";
-      document.getElementById("meta-stamp").textContent = `${WIN_LABELS[winKey] || winKey} • ${snap.n_games || 0} парт.`;
-      document.getElementById("kpi-rating").textContent = kpi.rating ?? "—";
-      document.getElementById("kpi-home").textContent = `Дом: ${kpi.home_rating ?? "—"}`;
-      document.getElementById("kpi-combr").textContent = kpi.combr ?? "—";
-      document.getElementById("kpi-window-label").textContent = `${WIN_LABELS[winKey] || winKey} (n=${snap.n_games ?? 0})`;
-      document.getElementById("kpi-perf").textContent = kpi.perf ?? "—";
-      document.getElementById("kpi-winpct").textContent = `Очки: ${kpi.win_pct ?? "—"}%`;
-      document.getElementById("kpi-acpl").textContent = kpi.acpl_median ?? "—";
-      document.getElementById("kpi-acpl-avg").textContent = `Ср: ${kpi.acpl_avg ?? "—"}`;
-      document.getElementById("kpi-std").textContent = `StdDev: ${band.std ?? "—"}`;
+      document.getElementById("meta-stamp").textContent = all
+        ? (isFallback ? `${winTitle} • 0 чист. / ${nAll} все` : `${winTitle} • ${nClean} чист. / ${nAll} все`)
+        : `${winTitle} • ${nClean} парт.`;
 
-      const delta = Number(kpi.delta || 0);
+      document.getElementById("kpi-rating").textContent = kpi.rating ?? "—";
+      document.getElementById("kpi-home").textContent =
+        allKpi ? `Дом: ${kpi.home_rating ?? "—"} • все: ${allKpi.home_rating ?? "—"}` : `Дом: ${kpi.home_rating ?? "—"}`;
+
+      document.getElementById("kpi-combr").textContent = kpi.combr ?? "—";
+      document.getElementById("kpi-window-label").textContent = allKpi
+        ? `${winTitle} (чист. n=${nClean}${isFallback ? "*" : ""}) • все: ${allKpi.combr ?? "—"} (n=${nAll})`
+        : `${winTitle} (n=${snap.n_games ?? 0})`;
+
+      document.getElementById("kpi-perf").textContent = kpi.perf ?? "—";
+      document.getElementById("kpi-winpct").textContent = allKpi
+        ? `Очки: ${kpi.win_pct ?? "—"}% • все: ${allKpi.perf ?? "—"} (${allKpi.win_pct ?? "—"}%)`
+        : `Очки: ${kpi.win_pct ?? "—"}%`;
+
+      document.getElementById("kpi-acpl").textContent = kpi.acpl_median ?? "—";
+      document.getElementById("kpi-acpl-avg").textContent = allKpi
+        ? `Ср: ${kpi.acpl_avg ?? "—"} • все: ${allKpi.acpl_median ?? "—"}/${allKpi.acpl_avg ?? "—"}`
+        : `Ср: ${kpi.acpl_avg ?? "—"}`;
+      document.getElementById("kpi-std").textContent = allBand
+        ? `StdDev: ${band.std ?? "—"} • все: ${allBand.std ?? "—"}`
+        : `StdDev: ${band.std ?? "—"}`;
+
+      const delta = kpi.delta !== undefined && kpi.delta !== null && kpi.delta !== "" ? Number(kpi.delta) : null;
       const deltaEl = document.getElementById("kpi-delta");
-      deltaEl.textContent = `${delta > 0 ? "+" : ""}${delta}`;
-      deltaEl.className = "kpi-value " + (Math.abs(delta) <= 20 ? "c-green" : Math.abs(delta) <= 60 ? "c-amber" : "c-red");
+      deltaEl.textContent = delta !== null && !Number.isNaN(delta) ? formatSigned(delta) : "—";
+      deltaEl.className =
+        "kpi-value " + (delta === null || Number.isNaN(delta) ? "" : Math.abs(delta) <= 20 ? "c-green" : Math.abs(delta) <= 60 ? "c-amber" : "c-red");
+      const deltaSubEl = document.getElementById("kpi-delta-sub");
+      if (deltaSubEl) {
+        deltaSubEl.textContent = allKpi ? `CombR − Дом • все: ${formatSigned(allKpi.delta)}` : "CombR − Дом";
+      }
 
       document.getElementById("kpi-hunter").textContent = contours.hunter_index ?? "—";
-      document.getElementById("kpi-hunter-pct").textContent = `Охотник: ${contours.hunter_pct ?? "—"}% партий`;
+      document.getElementById("kpi-hunter-pct").textContent = allContours
+        ? `Охотник: ${contours.hunter_pct ?? "—"}% • все: ${allContours.hunter_index ?? "—"} (${allContours.hunter_pct ?? "—"}%)`
+        : `Охотник: ${contours.hunter_pct ?? "—"}% партий`;
 
       renderSessionBanner(snap.session || {});
+      renderDualSliceCard(slices, winKey);
 
       document.getElementById("alerts-box").innerHTML = (snap.alerts || [])
         .map((a) => `<div class="alert-item ${escapeHtml(a.level)}">${escapeHtml(a.text)}</div>`)
         .join("");
 
-      const p10 = Number(band.p10 || 20);
-      const p50 = Number(band.p50 || 40);
-      const p90 = Number(band.p90 || 90);
-      document.getElementById("band-fill").style.left = `${Math.min(85, Math.max(2, (p10 / 120) * 100))}%`;
-      document.getElementById("band-fill").style.right = `${Math.min(92, Math.max(5, 100 - (p90 / 120) * 100))}%`;
-      document.getElementById("band-median").style.left = `${Math.min(95, Math.max(5, (p50 / 120) * 100))}%`;
-      document.getElementById("acpl-band-text").textContent = `P10: ${p10} | P50: ${p50} | P90: ${p90}`;
+      const p10 = Number(band.p10 ?? 20);
+      const p50 = Number(band.p50 ?? 40);
+      const p90 = Number(band.p90 ?? 90);
+      const leftPct = Math.min(90, Math.max(0, (p10 / 120) * 100));
+      const rightPct = Math.max(0, Math.min(100 - leftPct - 2, 100 - (p90 / 120) * 100));
+      document.getElementById("band-fill").style.left = `${leftPct}%`;
+      document.getElementById("band-fill").style.right = `${rightPct}%`;
+      document.getElementById("band-median").style.left = `${Math.min(98, Math.max(2, (p50 / 120) * 100))}%`;
+      document.getElementById("acpl-band-text").textContent = allBand
+        ? `P10: ${p10} | P50: ${p50} | P90: ${p90} • все: ${allBand.p10 ?? "—"}/${allBand.p50 ?? "—"}/${allBand.p90 ?? "—"}`
+        : `P10: ${p10} | P50: ${p50} | P90: ${p90}`;
 
-      document.getElementById("contour-diffs").textContent = `ΔGS: ${contours.d_gs ?? 0} | ΔAS: ${contours.d_as ?? 0}`;
+      document.getElementById("contour-diffs").textContent = allContours
+        ? `ΔGS: ${contours.d_gs ?? 0} | ΔAS: ${contours.d_as ?? 0} • все: ${allContours.d_gs ?? 0} | ${allContours.d_as ?? 0}`
+        : `ΔGS: ${contours.d_gs ?? 0} | ΔAS: ${contours.d_as ?? 0}`;
+
+      const pillSub = (val) => (allContours ? `<span class="kpi-sub">все: ${escapeHtml(val ?? "—")}</span>` : "");
       document.getElementById("contour-pills").innerHTML = `
-        <div class="contour-pill"><span class="c-label">GameR (Мысль)</span><span class="c-val">${contours.game_r ?? "—"}</span></div>
-        <div class="contour-pill"><span class="c-label">SpeedR (Темп)</span><span class="c-val">${contours.speed_r ?? "—"}</span></div>
-        <div class="contour-pill"><span class="c-label">AggrR (Натиск)</span><span class="c-val">${contours.aggr_r ?? "—"}</span></div>
-        <div class="contour-pill"><span class="c-label">StateR (Устойч.)</span><span class="c-val">${contours.state_r ?? "—"}</span></div>
+        <div class="contour-pill"><span class="c-label">GameR (Мысль)</span><span class="c-val">${escapeHtml(contours.game_r ?? "—")}</span>${pillSub(allContours?.game_r)}</div>
+        <div class="contour-pill"><span class="c-label">SpeedR (Темп)</span><span class="c-val">${escapeHtml(contours.speed_r ?? "—")}</span>${pillSub(allContours?.speed_r)}</div>
+        <div class="contour-pill"><span class="c-label">AggrR (Натиск)</span><span class="c-val">${escapeHtml(contours.aggr_r ?? "—")}</span>${pillSub(allContours?.aggr_r)}</div>
+        <div class="contour-pill"><span class="c-label">StateR (Устойч.)</span><span class="c-val">${escapeHtml(contours.state_r ?? "—")}</span>${pillSub(allContours?.state_r)}</div>
       `;
 
-      updateRadarChart([
-        contours.game_r || 2500,
-        contours.speed_r || 2500,
-        contours.aggr_r || 2500,
-        contours.state_r || 2500,
-      ]);
+      const cleanRadar = [
+        Number(contours.game_r || 2500),
+        Number(contours.speed_r || 2500),
+        Number(contours.aggr_r || 2500),
+        Number(contours.state_r || 2500),
+      ];
+      const allRadar = allContours
+        ? [
+            Number(allContours.game_r || 2500),
+            Number(allContours.speed_r || 2500),
+            Number(allContours.aggr_r || 2500),
+            Number(allContours.state_r || 2500),
+          ]
+        : null;
+      updateRadarChart(cleanRadar, allRadar);
 
-      renderMiddlegame(snap.middlegame || {});
-      renderPsychology(snap.psychology || {});
-      renderTime(snap.time || {}, snap.n_games || 0, snap.middlegame || {});
+      renderMiddlegame(clean.middlegame || {}, all?.middlegame || null);
+      renderPsychology(clean.psychology || {}, all?.psychology || null);
+      renderTime(snap.time || {}, slices, clean.middlegame || {}, all?.middlegame || null);
     }
   }
 
   if (api()) {
-    const [oppRes, gamesRes] = await Promise.all([
-      api().get_opponents_by_window(winKey),
-      api().get_recent_games(winKey, 80),
-    ]);
-    renderOpponentsTable(oppRes || { min_games: 3, max_pct: 35, items: [] }, winKey);
-    renderRecentGames(gamesRes || [], winKey);
+    try {
+      const [oppRes, gamesRes] = await Promise.all([
+        api().get_opponents_by_window(winKey),
+        api().get_recent_games(winKey, 80),
+      ]);
+      if (reqSeq !== state.windowReqSeq) return;
+      renderOpponentsTable(oppRes || { min_games: 3, max_pct: 35, items: [] }, winKey);
+      renderRecentGames(gamesRes || [], winKey);
+    } catch (_) {}
   }
 }
 
 // --- ГРАФИКИ ---
-function updateRadarChart(values) {
+function updateRadarChart(cleanValues, allValues) {
   if (!window.Chart) return;
   const labels = ["GameR", "SpeedR", "AggrR", "StateR"];
-  const minVal = Math.floor((Math.min(...values) - 80) / 50) * 50;
-  const maxVal = Math.ceil((Math.max(...values) + 80) / 50) * 50;
+  const combined = allValues ? [...cleanValues, ...allValues] : [...cleanValues];
+  let minVal = Math.max(1200, Math.floor((Math.min(...combined) - 80) / 50) * 50);
+  let maxVal = Math.min(3250, Math.ceil((Math.max(...combined) + 80) / 50) * 50);
+  if (minVal >= maxVal) {
+    minVal = Math.max(1200, maxVal - 100);
+    maxVal = Math.min(3250, minVal + 200);
+  }
+
+  const datasets = [
+    {
+      label: "Без лагов",
+      data: cleanValues,
+      backgroundColor: "rgba(98, 153, 36, 0.25)",
+      borderColor: "#629924",
+      pointBackgroundColor: "#fff",
+    },
+  ];
+  if (allValues) {
+    datasets.push({
+      label: "Все партии",
+      data: allValues,
+      backgroundColor: "rgba(230, 159, 0, 0.08)",
+      borderColor: "#e69f00",
+      borderDash: [5, 4],
+      pointBackgroundColor: "#e69f00",
+    });
+  }
 
   if (!state.charts.radar) {
     state.charts.radar = new Chart(document.getElementById("chart-radar"), {
       type: "radar",
-      data: {
-        labels,
-        datasets: [{
-          label: "Контуры",
-          data: values,
-          backgroundColor: "rgba(98, 153, 36, 0.25)",
-          borderColor: "#629924",
-          pointBackgroundColor: "#fff",
-        }],
-      },
+      data: { labels, datasets },
       options: {
         responsive: true,
         maintainAspectRatio: false,
-        plugins: { legend: { display: false } },
+        plugins: {
+          legend: {
+            display: Boolean(allValues),
+            position: "bottom",
+            labels: { color: "#bababa", boxWidth: 12, font: { size: 11 } },
+          },
+        },
         scales: {
           r: {
-            min: Math.max(1200, minVal),
-            max: Math.min(3250, maxVal),
+            min: minVal,
+            max: maxVal,
             ticks: { color: "#8b8987", backdropColor: "transparent", stepSize: 100 },
             grid: { color: "#363431" },
             pointLabels: { color: "#bababa", font: { size: 12 } },
@@ -459,9 +734,10 @@ function updateRadarChart(values) {
       },
     });
   } else {
-    state.charts.radar.options.scales.r.min = Math.max(1200, minVal);
-    state.charts.radar.options.scales.r.max = Math.min(3250, maxVal);
-    state.charts.radar.data.datasets[0].data = values;
+    state.charts.radar.options.plugins.legend.display = Boolean(allValues);
+    state.charts.radar.options.scales.r.min = minVal;
+    state.charts.radar.options.scales.r.max = maxVal;
+    state.charts.radar.data.datasets = datasets;
     state.charts.radar.update();
   }
 }
@@ -513,7 +789,7 @@ function renderSfLines(containerId, lines, board, onPick) {
     .map(
       (ln, i) => `<div class="sf-line-row" data-sf-idx="${i}">
         <span class="sf-score">${escapeHtml(ln.score_text)}</span>
-        <span class="sf-pv"><b>#${ln.rank}</b> ${escapeHtml(ln.pv_line || ln.first_san)}</span>
+        <span class="sf-pv"><b>#${escapeHtml(ln.rank)}</b> ${escapeHtml(ln.pv_line || ln.first_san)}</span>
       </div>`
     )
     .join("");
@@ -540,22 +816,22 @@ function updateTrainerEval(barPct, text) {
 
 async function launchFilteredTrainer(eco, side, pattern, filterTitle) {
   if (!api()?.get_positions_by_filter) return;
-  const rawTasks = await api().get_positions_by_filter(eco || null, side || null, pattern || null, 20, false, false);
-  const tasks = (rawTasks || []).map((t) => ({
-    ...t,
-    played_uci: normalizeUciWithChess(t.fen, t.played_uci),
-    best_uci: normalizeUciWithChess(t.fen, t.best_uci),
-  }));
-  if (!tasks.length) {
-    alert(`По фильтру «${filterTitle}» позиций не найдено.`);
-    return;
+  try {
+    const rawTasks = await api().get_positions_by_filter(eco || null, side || null, pattern || null, 20, false, false);
+    const tasks = (rawTasks || []).map(normalizeTask);
+    if (!tasks.length) {
+      alert(`По фильтру «${filterTitle}» позиций не найдено.`);
+      return;
+    }
+    state.deck = tasks;
+    state.deckFilterLabel = filterTitle;
+    closeDrawer();
+    switchTab("trainer");
+    renderDeckPills();
+    loadTask(0);
+  } catch (err) {
+    alert(`Ошибка загрузки позиций: ${err?.message || err}`);
   }
-  state.deck = tasks;
-  state.deckFilterLabel = filterTitle;
-  closeDrawer();
-  switchTab("trainer");
-  renderDeckPills();
-  loadTask(0);
 }
 
 async function loadFreshDeck() {
@@ -563,11 +839,7 @@ async function loadFreshDeck() {
   btn.disabled = true;
   try {
     const rawTasks = await api().get_trainer_deck(true);
-    const tasks = (rawTasks || []).map((t) => ({
-      ...t,
-      played_uci: normalizeUciWithChess(t.fen, t.played_uci),
-      best_uci: normalizeUciWithChess(t.fen, t.best_uci),
-    }));
+    const tasks = (rawTasks || []).map(normalizeTask);
     if (!tasks.length) {
       alert("В базе не осталось нерешённых задач — попробуй фильтры по дебютам или паттернам.");
       return;
@@ -578,6 +850,8 @@ async function loadFreshDeck() {
     renderDeckPills();
     loadTask(0);
     playSound("success");
+  } catch (err) {
+    alert(`Ошибка обновления колоды: ${err?.message || err}`);
   } finally {
     btn.disabled = false;
   }
@@ -601,6 +875,7 @@ function loadTask(idx) {
   if (!state.deck.length) return;
   clearInterval(state.timerHandle);
   clearTimeout(state.replyTimeout);
+  state.taskSeq += 1;
   state.busyChecking = false;
 
   state.taskIdx = (idx + state.deck.length) % state.deck.length;
@@ -624,8 +899,8 @@ function loadTask(idx) {
   state.chess = createChess(task.fen);
 
   clearOverlays(state.board);
-  state.board.setOrientation(sideColor);
-  state.board.setPosition(task.fen, true);
+  state.board?.setOrientation(sideColor);
+  state.board?.setPosition(task.fen, false);
   updateTrainerEval(50 + (task.side === "w" ? 18 : -18), "—");
 
   renderDeckPills();
@@ -650,16 +925,26 @@ function attachUserBoardInput(task) {
     }
     if (event.type === INPUT_EVENT_TYPE.validateMoveInput) {
       let uci = `${event.squareFrom}${event.squareTo}`;
+      let moved = null;
       if (state.chess) {
         const piece = state.chess.get(event.squareFrom);
         const isPromo = piece && piece.type === "p" && (event.squareTo[1] === "8" || event.squareTo[1] === "1");
-        const moveObj = state.chess.move({
+        moved = moveSafe(state.chess, {
           from: event.squareFrom,
           to: event.squareTo,
           promotion: isPromo ? "q" : undefined,
         });
-        if (!moveObj) return false;
+        if (!moved) return false;
         if (isPromo) uci += "q";
+      }
+      if (isSpecialChessMove(moved)) {
+        const fenAfter = state.chess.fen();
+        const curSeq = state.taskSeq;
+        requestAnimationFrame(() => {
+          if (state.board && state.taskSeq === curSeq && state.chess?.fen() === fenAfter) {
+            state.board.setPosition(fenAfter, false);
+          }
+        });
       }
       handleModeBMove(task, uci);
       return true;
@@ -680,28 +965,56 @@ function startModeB(task) {
 }
 
 async function handleModeBMove(task, userUci) {
+  const seq = state.taskSeq;
   state.busyChecking = true;
-  state.board.disableMoveInput();
+  state.board?.disableMoveInput();
   state.sessionDirty = true;
 
   const fb = document.getElementById("trainer-feedback");
   fb.className = "alert-item info";
   fb.textContent = "⏳ Проверка хода (MultiPV=3)...";
 
-  const res = await api().evaluate_trainer_step(
-    state.currentFen,
-    userUci,
-    state.expectedBestUci,
-    state.stepNum,
-    MIN_USER_MOVES
-  );
+  let res;
+  try {
+    res = await api().evaluate_trainer_step(
+      state.currentFen,
+      userUci,
+      state.expectedBestUci,
+      state.stepNum,
+      MIN_USER_MOVES
+    );
+  } catch (err) {
+    if (seq !== state.taskSeq) return;
+    state.chess = createChess(state.currentFen);
+    await state.board?.setPosition(state.currentFen, false);
+    if (seq !== state.taskSeq) return;
+    fb.className = "alert-item danger";
+    fb.textContent = `Ошибка проверки хода: ${err?.message || err}. Попробуйте ещё раз.`;
+    state.busyChecking = false;
+    attachUserBoardInput(task);
+    return;
+  }
+
+  if (seq !== state.taskSeq) return;
+
+  if (!res || res.ok === false || res.error) {
+    state.chess = createChess(state.currentFen);
+    await state.board?.setPosition(state.currentFen, false);
+    if (seq !== state.taskSeq) return;
+    fb.className = "alert-item danger";
+    fb.textContent = `Ошибка Stockfish: ${res?.error || "нет ответа"}. Ход не засчитан как ошибка.`;
+    state.busyChecking = false;
+    attachUserBoardInput(task);
+    return;
+  }
 
   updateTrainerEval(res.eval_bar_pct, res.eval_text);
 
   // Неверный ход: НЕ сбрасываем серию к шагу 1 — оставляем текущую позицию и сразу разрешаем повтор
   if (!res.is_correct) {
     state.chess = createChess(state.currentFen);
-    await state.board.setPosition(state.currentFen, false);
+    await state.board?.setPosition(state.currentFen, false);
+    if (seq !== state.taskSeq) return;
     clearOverlays(state.board);
     drawArrow(state.board, userUci, ARROW_TYPE.danger);
     if (res.best_uci) drawArrow(state.board, res.best_uci, ARROW_TYPE.default);
@@ -722,7 +1035,10 @@ async function handleModeBMove(task, userUci) {
       const st = isRepeat ? "repeated_blunder" : "failed";
       task.status = st;
       renderDeckPills();
-      await api().save_trainer_result(task.fen, task.best_uci, "B", st, userUci, elapsed);
+      try {
+        await api().save_trainer_result(task.fen, task.best_uci, "B", st, userUci, elapsed);
+      } catch (_) {}
+      if (seq !== state.taskSeq) return;
     }
 
     state.busyChecking = false;
@@ -742,7 +1058,7 @@ async function handleModeBMove(task, userUci) {
     const elapsed = Math.round(performance.now() - state.taskStartMs);
 
     playSound("success");
-    state.board.addMarker(MARKER_TYPE.circle, userUci.slice(2, 4));
+    state.board?.addMarker(MARKER_TYPE.circle, userUci.slice(2, 4));
     task.status = "solved";
     const dItem = state.dailyDeck.find((d) => d.fen === task.fen);
     if (dItem) dItem.status = "solved";
@@ -752,7 +1068,9 @@ async function handleModeBMove(task, userUci) {
 
     fb.className = "alert-item info";
     fb.textContent = `✅ ${res.finish_reason || `Решено за ${state.stepNum} ход(а)!`} (${(elapsed / 1000).toFixed(1)} с) • ${state.solvedLine.join(" ")}`;
-    await api().save_trainer_result(task.fen, task.best_uci, "B", "solved", userUci, elapsed);
+    try {
+      await api().save_trainer_result(task.fen, task.best_uci, "B", "solved", userUci, elapsed);
+    } catch (_) {}
     return;
   }
 
@@ -762,6 +1080,7 @@ async function handleModeBMove(task, userUci) {
   fb.textContent = `✅ Точно (${res.user_san || userUci}${res.alt_accepted ? " — равноценный" : ""})! Ответ: ${res.opp_san || res.opp_uci}...`;
 
   state.replyTimeout = setTimeout(async () => {
+    if (seq !== state.taskSeq) return;
     playSound("move");
     state.currentFen = res.fen_after_opp;
     state.expectedBestUci = res.next_best_uci || "";
@@ -771,7 +1090,8 @@ async function handleModeBMove(task, userUci) {
 
     clearOverlays(state.board);
     renderSfLines("trainer-sf-lines", [], state.board);
-    await state.board.setPosition(state.currentFen, true);
+    await state.board?.setPosition(state.currentFen, true);
+    if (seq !== state.taskSeq) return;
     drawArrow(state.board, res.opp_uci, ARROW_TYPE.danger);
     updateTrainerMeta(task);
 
@@ -782,16 +1102,20 @@ async function handleModeBMove(task, userUci) {
 }
 
 function startModeA(task) {
-  state.board.disableMoveInput();
+  const seq = state.taskSeq;
+  state.board?.disableMoveInput();
   document.getElementById("mode-a-controls").style.display = "none";
   const fb = document.getElementById("trainer-feedback");
   fb.className = "alert-item warn";
   fb.textContent = "⚡ 3 секунды: найди угрозу / мотив без хода!";
 
-  let left = 3.0;
   document.getElementById("trainer-timer").textContent = "3.0с";
   state.timerHandle = setInterval(() => {
-    left = Math.max(0, left - 0.1);
+    if (seq !== state.taskSeq) {
+      clearInterval(state.timerHandle);
+      return;
+    }
+    const left = Math.max(0, 3.0 - (performance.now() - state.taskStartMs) / 1000);
     document.getElementById("trainer-timer").textContent = `${left.toFixed(1)}с`;
     if (left <= 0) {
       clearInterval(state.timerHandle);
@@ -817,10 +1141,10 @@ function renderDeckPills() {
   if (rBtn) rBtn.onclick = resetToDailyDeck;
 }
 
-// --- СПАРРИНГ СО STOCKFISH ---
+// --- СПАРРИНГ СО STOCKFISH (без задержки анимации для 1+0) ---
 function ensureSparringBoard() {
   if (!state.spar.board) {
-    state.spar.board = createBoardInstance("sparring-board");
+    state.spar.board = createBoardInstance("sparring-board", { animationDuration: 0 });
   }
 }
 
@@ -848,6 +1172,7 @@ function updateSparClocksUI() {
     oppEl.className = `spar-clock mono ${!isMyTurn ? "active" : ""} ${oppShow < 10 ? "low" : ""}`;
 
     if (isMyTurn && myShow <= 0) {
+      state.spar.myClock = 0;
       concludeSparring("0", "⏱ Флаг");
       return;
     }
@@ -883,11 +1208,28 @@ async function startSparringGame() {
   const colorPref = document.getElementById("spar-color").value;
 
   const [baseMinStr, incStr] = tc.split("+");
-  const baseSec = Number(baseMinStr) * 60;
-  const incSec = Number(incStr || 0);
+  const parsedBase = Number(baseMinStr) * 60;
+  const baseSec = Number.isFinite(parsedBase) && parsedBase > 0 ? parsedBase : 60;
+  const parsedInc = Number(incStr || 0);
+  const incSec = Number.isFinite(parsedInc) && parsedInc >= 0 ? parsedInc : 0;
 
-  const setup = await api().start_sparring(scenario, colorPref);
-  if (!setup || !setup.ok || seq !== state.spar.gameSeq) return;
+  let setup;
+  try {
+    setup = await api().start_sparring(scenario, colorPref);
+  } catch (err) {
+    if (seq !== state.spar.gameSeq) return;
+    document.getElementById("sparring-arena").style.display = "block";
+    document.getElementById("spar-status").className = "alert-item danger";
+    document.getElementById("spar-status").textContent = `Ошибка запуска спарринга: ${err?.message || err}`;
+    return;
+  }
+  if (seq !== state.spar.gameSeq) return;
+  if (!setup || !setup.ok) {
+    document.getElementById("sparring-arena").style.display = "block";
+    document.getElementById("spar-status").className = "alert-item danger";
+    document.getElementById("spar-status").textContent = `Не удалось начать спарринг: ${setup?.error || "нет позиции"}`;
+    return;
+  }
 
   state.spar.active = true;
   state.spar.thinking = false;
@@ -914,8 +1256,8 @@ async function startSparringGame() {
   renderSparMoves();
 
   clearOverlays(state.spar.board);
-  state.spar.board.setOrientation(setup.user_color === "black" ? COLOR.black : COLOR.white);
-  state.spar.board.setPosition(setup.fen, false);
+  state.spar.board?.setOrientation(setup.user_color === "black" ? COLOR.black : COLOR.white);
+  state.spar.board?.setPosition(setup.fen, false);
   updateSparClocksUI();
 
   state.spar.clockTimer = setInterval(updateSparClocksUI, 100);
@@ -932,22 +1274,27 @@ function attachSparringInput() {
   state.spar.board.enableMoveInput((event) => {
     if (!state.spar.active || state.spar.thinking) return false;
     if (event.type === INPUT_EVENT_TYPE.moveInputStarted) {
-      const piece = state.spar.chess.get(event.squareFrom);
+      const piece = state.spar.chess?.get(event.squareFrom);
       const myTurnChar = state.spar.userColor === "white" ? "w" : "b";
       return Boolean(piece && piece.color === myTurnChar && state.spar.chess.turn() === myTurnChar);
     }
     if (event.type === INPUT_EVENT_TYPE.validateMoveInput) {
       const piece = state.spar.chess.get(event.squareFrom);
       const isPromo = piece && piece.type === "p" && (event.squareTo[1] === "8" || event.squareTo[1] === "1");
-      const mv = state.spar.chess.move({
+      const mv = moveSafe(state.spar.chess, {
         from: event.squareFrom,
         to: event.squareTo,
         promotion: isPromo ? "q" : undefined,
       });
       if (!mv) return false;
+
       const spent = Math.max(0.05, (performance.now() - state.spar.turnStartMs) / 1000);
       state.spar.myClock = Math.max(0, state.spar.myClock - spent) + state.spar.incSec;
       const uci = `${mv.from}${mv.to}${mv.promotion || ""}`;
+      const fenAfterUser = state.spar.chess.fen();
+      const gameSeqNow = state.spar.gameSeq;
+      const needsSync = isSpecialChessMove(mv);
+
       state.spar.movesData.push({ uci, time_spent: Number(spent.toFixed(2)), clock_left: Number(state.spar.myClock.toFixed(2)) });
       state.spar.sanList.push(mv.san);
       playSound(mv.captured ? "capture" : "move");
@@ -959,9 +1306,27 @@ function attachSparringInput() {
       if (chessGameOver(state.spar.chess)) {
         const res = chessCheckmate(state.spar.chess) ? "1" : "0.5";
         const rsn = chessCheckmate(state.spar.chess) ? "# Мат" : "½ Ничья";
+        if (needsSync) {
+          requestAnimationFrame(() => {
+            if (state.spar.board && state.spar.chess?.fen() === fenAfterUser) {
+              state.spar.board.setPosition(fenAfterUser, false);
+              clearOverlays(state.spar.board);
+              drawArrow(state.spar.board, uci, ARROW_TYPE.default);
+            }
+          });
+        }
         concludeSparring(res, rsn);
       } else {
-        requestSparringEngineMove(state.spar.gameSeq);
+        if (needsSync) {
+          requestAnimationFrame(() => {
+            if (state.spar.active && state.spar.gameSeq === gameSeqNow && state.spar.chess?.fen() === fenAfterUser && state.spar.board) {
+              state.spar.board.setPosition(fenAfterUser, false);
+              clearOverlays(state.spar.board);
+              drawArrow(state.spar.board, uci, ARROW_TYPE.default);
+            }
+          });
+        }
+        requestSparringEngineMove(gameSeqNow);
       }
       return true;
     }
@@ -970,12 +1335,22 @@ function attachSparringInput() {
 
 async function requestSparringEngineMove(seq) {
   state.spar.thinking = true;
-  state.spar.board.disableMoveInput();
+  state.spar.board?.disableMoveInput();
   const statusEl = document.getElementById("spar-status");
+  statusEl.className = "alert-item info";
   statusEl.textContent = "⏳ Ход Stockfish...";
   const t0 = performance.now();
 
-  const res = await api().sparring_engine_move(state.spar.chess.fen(), state.spar.elo, state.spar.mode);
+  let res;
+  try {
+    res = await api().sparring_engine_move(state.spar.chess.fen(), state.spar.elo, state.spar.mode);
+  } catch (err) {
+    if (!state.spar.active || seq !== state.spar.gameSeq) return;
+    statusEl.className = "alert-item danger";
+    statusEl.textContent = `Ошибка движка: ${err?.message || err}`;
+    state.spar.thinking = false;
+    return;
+  }
   if (!state.spar.active || seq !== state.spar.gameSeq) return;
 
   const spent = Math.max(0.05, (performance.now() - t0) / 1000);
@@ -989,7 +1364,7 @@ async function requestSparringEngineMove(seq) {
   }
 
   const uci = res.best_uci;
-  const mv = state.spar.chess.move({
+  const mv = moveSafe(state.spar.chess, {
     from: uci.slice(0, 2),
     to: uci.slice(2, 4),
     promotion: uci.length > 4 ? uci[4] : undefined,
@@ -1005,7 +1380,8 @@ async function requestSparringEngineMove(seq) {
   playSound(mv.captured ? "capture" : "move");
 
   clearOverlays(state.spar.board);
-  await state.spar.board.setPosition(state.spar.chess.fen(), true);
+  await state.spar.board?.setPosition(state.spar.chess.fen(), false);
+  if (!state.spar.active || seq !== state.spar.gameSeq) return;
   drawArrow(state.spar.board, uci, ARROW_TYPE.danger);
   renderSparMoves();
 
@@ -1026,8 +1402,10 @@ async function concludeSparring(result, reason) {
   if (!state.spar.active) return;
   state.spar.active = false;
   state.spar.thinking = false;
+  state.spar.gameSeq += 1;
+  const finishSeq = state.spar.gameSeq;
   clearInterval(state.spar.clockTimer);
-  if (state.spar.board) state.spar.board.disableMoveInput();
+  state.spar.board?.disableMoveInput();
   updateSparClocksUI();
 
   const statusEl = document.getElementById("spar-status");
@@ -1035,18 +1413,28 @@ async function concludeSparring(result, reason) {
   statusEl.textContent = `Партия завершена (${result === "1" ? "Победа" : result === "0" ? "Поражение" : "Ничья"} • ${reason}). Расчёт 4 контуров...`;
   playSound(result === "1" ? "success" : "error");
 
-  const rep = await api().finish_sparring(
-    state.spar.movesData,
-    state.spar.startFen,
-    state.spar.userColor,
-    state.spar.timeControl,
-    state.spar.elo,
-    state.spar.mode,
-    result,
-    reason
-  );
-
   const repBox = document.getElementById("spar-report");
+  let rep;
+  try {
+    rep = await api().finish_sparring(
+      state.spar.movesData,
+      state.spar.startFen,
+      state.spar.userColor,
+      state.spar.timeControl,
+      state.spar.elo,
+      state.spar.mode,
+      result,
+      reason
+    );
+  } catch (err) {
+    if (finishSeq !== state.spar.gameSeq) return;
+    repBox.style.display = "block";
+    repBox.innerHTML = `<div class="alert-item danger">Ошибка анализа: ${escapeHtml(err?.message || err)}</div>`;
+    return;
+  }
+
+  if (finishSeq !== state.spar.gameSeq) return;
+
   if (!rep || !rep.ok) {
     repBox.style.display = "block";
     repBox.innerHTML = `<div class="alert-item danger">Ошибка анализа: ${escapeHtml(rep?.error || "неизвестно")}</div>`;
@@ -1057,16 +1445,16 @@ async function concludeSparring(result, reason) {
   repBox.style.display = "block";
   repBox.innerHTML = `
     <div class="spar-report-card">
-      <div style="color:#fff; font-weight:700; font-size:13px;">Послематчевый расчёт 4 контуров (CombR: ${rep.comb_r})</div>
+      <div style="color:#fff; font-weight:700; font-size:13px;">Послематчевый расчёт 4 контуров (CombR: ${escapeHtml(rep.comb_r)})</div>
       <div class="spar-report-grid">
-        <div class="spar-stat"><span>GameR</span><b>${rep.game_r}</b></div>
-        <div class="spar-stat"><span>SpeedR</span><b>${rep.speed_r}</b></div>
-        <div class="spar-stat"><span>AggrR</span><b>${rep.aggr_r}</b></div>
-        <div class="spar-stat"><span>StateR</span><b>${rep.state_r}</b></div>
-        <div class="spar-stat"><span>ACPL (без &lt;10с)</span><b>${rep.acpl}</b></div>
-        <div class="spar-stat"><span>Ср. темп</span><b>${rep.avg_time} с</b></div>
-        <div class="spar-stat"><span>Индекс Охотника</span><b>${rep.hunter_index}</b></div>
-        <div class="spar-stat"><span>ΔGS / ΔAS</span><b>${rep.d_gs} / ${rep.d_as}</b></div>
+        <div class="spar-stat"><span>GameR</span><b>${escapeHtml(rep.game_r)}</b></div>
+        <div class="spar-stat"><span>SpeedR</span><b>${escapeHtml(rep.speed_r)}</b></div>
+        <div class="spar-stat"><span>AggrR</span><b>${escapeHtml(rep.aggr_r)}</b></div>
+        <div class="spar-stat"><span>StateR</span><b>${escapeHtml(rep.state_r)}</b></div>
+        <div class="spar-stat"><span>ACPL (без &lt;10с)</span><b>${escapeHtml(rep.acpl)}</b></div>
+        <div class="spar-stat"><span>Ср. темп</span><b>${escapeHtml(rep.avg_time)} с</b></div>
+        <div class="spar-stat"><span>Индекс Охотника</span><b>${escapeHtml(rep.hunter_index)}</b></div>
+        <div class="spar-stat"><span>ΔGS / ΔAS</span><b>${escapeHtml(rep.d_gs)} / ${escapeHtml(rep.d_as)}</b></div>
       </div>
     </div>
   `;
@@ -1075,7 +1463,12 @@ async function concludeSparring(result, reason) {
 
 async function refreshSparringHistory() {
   if (!api()?.get_sparring_history) return;
-  const rows = await api().get_sparring_history(20);
+  let rows;
+  try {
+    rows = await api().get_sparring_history(20);
+  } catch (_) {
+    return;
+  }
   const tbody = document.getElementById("spar-history-tbody");
   if (!rows || !rows.length) {
     tbody.innerHTML = `<tr><td colspan="6" class="kpi-sub">Пока нет сыгранных спаррингов.</td></tr>`;
@@ -1087,12 +1480,12 @@ async function refreshSparringHistory() {
       const modeShort = r.mode === "predator" ? "Хищник" : "Класс.";
       const cls = r.result === "1" ? "c-green" : r.result === "0" ? "c-red" : "";
       return `<tr>
-        <td class="mono">${dtStr}</td>
+        <td class="mono">${escapeHtml(dtStr)}</td>
         <td class="mono">${escapeHtml(r.time_control)}</td>
-        <td>${r.stockfish_elo} (${modeShort})</td>
+        <td>${escapeHtml(r.stockfish_elo)} (${modeShort})</td>
         <td class="num ${cls}">${escapeHtml(r.result)}</td>
-        <td class="num"><b>${r.comb_r}</b></td>
-        <td class="num mono">${r.acpl} / ${r.avg_time}с</td>
+        <td class="num"><b>${escapeHtml(r.comb_r)}</b></td>
+        <td class="num mono">${escapeHtml(r.acpl)} / ${escapeHtml(r.avg_time)}с</td>
       </tr>`;
     })
     .join("");
@@ -1113,19 +1506,21 @@ function renderOpeningsTable() {
   document.getElementById("openings-tbody").innerHTML = rows
     .map((o) => {
       const lineHtml = o.opening_line ? `<div class="kpi-sub mono">${escapeHtml(o.opening_line)}</div>` : "";
-      return `<tr class="clickable" data-eco="${escapeHtml(o.eco)}" data-side="${escapeHtml(o.side)}" data-name="${escapeHtml(o.name || "")}" data-line="${escapeHtml(o.opening_line || "")}" data-games="${o.games}" data-score="${o.score_pct}" data-acpl="${o.avg_acpl}">
+      return `<tr class="clickable" data-eco="${escapeHtml(o.eco)}" data-side="${escapeHtml(o.side)}" data-name="${escapeHtml(o.name || "")}" data-line="${escapeHtml(o.opening_line || "")}" data-games="${escapeHtml(o.games)}" data-score="${escapeHtml(o.score_pct)}" data-acpl="${escapeHtml(o.avg_acpl)}">
         <td class="mono">${escapeHtml(o.eco)}</td>
         <td><div>${escapeHtml(o.name || "—")}</div>${lineHtml}</td>
         <td>${o.side === "white" ? "Белые" : o.side === "black" ? "Чёрные" : escapeHtml(o.side)}</td>
-        <td class="num">${o.games}</td>
-        <td class="num ${o.score_pct < 42 ? "c-red" : o.score_pct >= 58 ? "c-green" : ""}">${o.score_pct}%</td>
-        <td class="num">${o.avg_acpl}</td>
+        <td class="num">${escapeHtml(o.games)}</td>
+        <td class="num ${o.score_pct < 42 ? "c-red" : o.score_pct >= 58 ? "c-green" : ""}">${escapeHtml(o.score_pct)}%</td>
+        <td class="num">${escapeHtml(o.avg_acpl)}</td>
       </tr>`;
     })
     .join("");
 }
 
 async function openOpeningDrawer(dataset) {
+  state.drawerSeq += 1;
+  const dSeq = state.drawerSeq;
   const { eco, side, name, line, games, score, acpl } = dataset;
   const sideRu = side === "white" ? "Белые" : side === "black" ? "Чёрные" : side;
   openDrawer(`${eco} • ${sideRu}`);
@@ -1135,9 +1530,9 @@ async function openOpeningDrawer(dataset) {
     <div style="margin-bottom:4px; color:#fff; font-weight:600;">${escapeHtml(name || eco)}</div>
     ${line ? `<div class="mono kpi-sub" style="margin-bottom:12px;">${escapeHtml(line)}</div>` : ""}
     <div class="grid-3" style="margin-bottom:14px;">
-      <div class="kpi-card"><div class="kpi-label">Партий</div><div class="kpi-value" style="font-size:20px;">${games}</div></div>
-      <div class="kpi-card"><div class="kpi-label">Очки</div><div class="kpi-value" style="font-size:20px;">${score}%</div></div>
-      <div class="kpi-card"><div class="kpi-label">Ср. ACPL</div><div class="kpi-value" style="font-size:20px;">${acpl}</div></div>
+      <div class="kpi-card"><div class="kpi-label">Партий</div><div class="kpi-value" style="font-size:20px;">${escapeHtml(games)}</div></div>
+      <div class="kpi-card"><div class="kpi-label">Очки</div><div class="kpi-value" style="font-size:20px;">${escapeHtml(score)}%</div></div>
+      <div class="kpi-card"><div class="kpi-label">Ср. ACPL</div><div class="kpi-value" style="font-size:20px;">${escapeHtml(acpl)}</div></div>
     </div>
     <button class="btn btn-primary" id="btn-train-opening" style="width:100%; margin-bottom:16px; padding:10px;">
       🎯 Отработать позиции из ${escapeHtml(eco)} в тренажёре
@@ -1149,13 +1544,19 @@ async function openOpeningDrawer(dataset) {
   document.getElementById("btn-train-opening").onclick = () => launchFilteredTrainer(eco, side, null, `${eco} (${sideRu})`);
 
   if (api()?.get_positions_by_filter) {
-    const rawList = await api().get_positions_by_filter(eco, side, null, 8, false, false);
-    const list = (rawList || []).map((t) => ({
-      ...t,
-      played_uci: normalizeUciWithChess(t.fen, t.played_uci),
-      best_uci: normalizeUciWithChess(t.fen, t.best_uci),
-    }));
+    let rawList;
+    try {
+      rawList = await api().get_positions_by_filter(eco, side, null, 8, false, false);
+    } catch (err) {
+      if (dSeq !== state.drawerSeq) return;
+      const listEl = document.getElementById("drawer-opening-positions");
+      if (listEl) listEl.innerHTML = `<div class="alert-item danger">Ошибка загрузки: ${escapeHtml(err?.message || err)}</div>`;
+      return;
+    }
+    if (dSeq !== state.drawerSeq) return;
+    const list = (rawList || []).map(normalizeTask);
     const listEl = document.getElementById("drawer-opening-positions");
+    if (!listEl) return;
     if (!list.length) {
       listEl.innerHTML = `<div class="alert-item info">В базе пока нет сохранённых зевков для ${escapeHtml(eco)} (${sideRu}).</div>`;
       return;
@@ -1164,7 +1565,7 @@ async function openOpeningDrawer(dataset) {
       .map(
         (p, i) => `<div class="alert-item warn" style="margin-bottom:8px; display:flex; justify-content:space-between; align-items:center; gap:8px;">
           <div>
-            <div><b>#${i + 1}</b> • ${escapeHtml(labelPattern(p.pattern_tag))} (−${p.cp_loss} cp)</div>
+            <div><b>#${i + 1}</b> • ${escapeHtml(labelPattern(p.pattern_tag))} (−${escapeHtml(p.cp_loss)} cp)</div>
             <div class="mono" style="font-size:12px; opacity:0.85;">Ход ${escapeHtml(p.played_label || p.played_uci)} вместо ${escapeHtml(p.best_label || p.best_uci)}</div>
           </div>
           <button class="btn" data-open-pos="${i}">На доску →</button>
@@ -1184,32 +1585,57 @@ async function openOpeningDrawer(dataset) {
   }
 }
 
-function renderMiddlegame(mg) {
+function renderMiddlegame(mg, mgAll) {
   const buckets = mg.buckets || {};
+  const allBuckets = mgAll?.buckets || {};
   const phases = mg.phases || {};
+  const allPhases = mgAll?.phases || null;
   const labels = Object.keys(buckets);
   const times = labels.map((k) => Number(buckets[k].avg_time || 0));
   const blunders = labels.map((k) => Number(buckets[k].blunders || 0));
 
   const bucketRowsHtml = labels
-    .map(
-      (k) => `<div style="display:flex; justify-content:space-between; padding:6px 0; border-bottom:1px solid var(--border); font-size:13px;">
+    .map((k) => {
+      const ab = allBuckets[k];
+      const allTxt = ab
+        ? ` <span class="kpi-sub">(все: ${(Number(ab.avg_time) || 0).toFixed(2)} с / ${escapeHtml(ab.blunders || 0)})</span>`
+        : "";
+      return `<div style="display:flex; justify-content:space-between; padding:6px 0; border-bottom:1px solid var(--border); font-size:13px; gap:8px;">
         <span>Ходы <b>${escapeHtml(k)}</b>${k === "16-20" ? " (Час X)" : ""}</span>
-        <span class="mono"><span class="c-amber">${(buckets[k].avg_time || 0).toFixed(2)} с</span> • <span class="c-red">${buckets[k].blunders || 0} зевков</span></span>
-      </div>`
-    )
+        <span class="mono" style="text-align:right;"><span class="c-amber">${(Number(buckets[k].avg_time) || 0).toFixed(2)} с</span> • <span class="c-red">${escapeHtml(buckets[k].blunders || 0)} зевков</span>${allTxt}</span>
+      </div>`;
+    })
     .join("");
+
+  const allMedSub = mgAll?.first_blunder_median_move !== undefined
+    ? `<div class="kpi-sub">Все партии: ${escapeHtml(mgAll.first_blunder_median_move)} ход</div>`
+    : "";
+  const allSlivSub = mgAll?.sliv_plus3_pct !== undefined
+    ? `<div class="kpi-sub">Все партии: ${escapeHtml(mgAll.sliv_plus3_pct)}%</div>`
+    : "";
+  const allPhasesLine = allPhases
+    ? `<div class="kpi-sub mono" style="margin-top:4px;">Все партии — Дебют: ${escapeHtml(allPhases.opening ?? "—")} • Миттель.: ${escapeHtml(allPhases.middlegame ?? "—")} • Эндшп.: ${escapeHtml(allPhases.endgame ?? "—")}</div>`
+    : "";
 
   document.getElementById("mg-summary").innerHTML = `
     <div class="grid-2">
-      <div class="kpi-card"><div class="kpi-label">Медиана 1-го зевка</div><div class="kpi-value">${mg.first_blunder_median_move || "—"} ход</div></div>
-      <div class="kpi-card"><div class="kpi-label">Слив перевеса +3.0</div><div class="kpi-value c-amber">${mg.sliv_plus3_pct ?? 0}%</div></div>
+      <div class="kpi-card">
+        <div class="kpi-label">Медиана 1-го зевка</div>
+        <div class="kpi-value">${escapeHtml(mg.first_blunder_median_move || "—")} ход</div>
+        ${allMedSub}
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Слив перевеса +3.0</div>
+        <div class="kpi-value c-amber">${escapeHtml(mg.sliv_plus3_pct ?? 0)}%</div>
+        ${allSlivSub}
+      </div>
     </div>
     <div class="kpi-card">
-      <div class="kpi-label" style="margin-bottom:6px;">Темп по фазам партии (с/ход)</div>
+      <div class="kpi-label" style="margin-bottom:6px;">Темп по фазам партии (с/ход, без лагов)</div>
       <div class="mono" style="font-size:13px; color:#fff;">
-        Дебют: <b>${phases.opening ?? "—"}</b> • Миттельшпиль: <b>${phases.middlegame ?? "—"}</b> • Эндшпиль: <b>${phases.endgame ?? "—"}</b>
+        Дебют: <b>${escapeHtml(phases.opening ?? "—")}</b> • Миттельшпиль: <b>${escapeHtml(phases.middlegame ?? "—")}</b> • Эндшпиль: <b>${escapeHtml(phases.endgame ?? "—")}</b>
       </div>
+      ${allPhasesLine}
     </div>
     <div class="kpi-card">
       <div class="kpi-label" style="margin-bottom:6px;">Среднее время и зевки по стадиям (11–30)</div>
@@ -1246,33 +1672,51 @@ function renderMiddlegame(mg) {
   });
 }
 
-function renderPsychology(psych) {
+function renderPsychology(psych, psychAll) {
   const patterns = psych.patterns || {};
+  const allPatterns = psychAll?.patterns || {};
   const rawKeys = Object.keys(patterns);
   const ruLabels = rawKeys.map((k) => labelPattern(k));
-  const counts = Object.values(patterns);
-  const total = counts.reduce((acc, v) => acc + Number(v || 0), 0);
+  const counts = rawKeys.map((k) => Number(patterns[k] || 0));
+  const total = counts.reduce((acc, v) => acc + v, 0);
 
   const patternItemsHtml = rawKeys
     .map((key) => {
       const cnt = Number(patterns[key] || 0);
+      const allCnt = allPatterns[key];
       const pct = total > 0 ? Math.round((100 * cnt) / total) : 0;
       const titleRu = labelPattern(key);
+      const allNote = allCnt !== undefined ? ` • все: ${allCnt}` : "";
       return `<div style="display:flex; justify-content:space-between; align-items:center; gap:10px; padding:8px 10px; background:var(--bg); border:1px solid var(--border); border-radius:6px;">
         <div>
           <div style="color:#fff; font-weight:500;">${escapeHtml(titleRu)}</div>
-          <div class="kpi-sub">${cnt} ошибок (${pct}%)</div>
+          <div class="kpi-sub">${cnt} ошибок (${pct}%)${escapeHtml(allNote)}</div>
         </div>
         <button class="btn btn-primary" data-train-pattern="${escapeHtml(key)}" data-pattern-title="${escapeHtml(titleRu)}">🎯 Тренировать</button>
       </div>`;
     })
     .join("");
 
+  const allFirstSub = psychAll?.first_blunder_move !== undefined
+    ? `<div class="kpi-sub">Все партии: ${escapeHtml(psychAll.first_blunder_move)} ход</div>`
+    : "";
+  const allCascSub = psychAll?.cascade_pct !== undefined
+    ? `<div class="kpi-sub">Все партии: ${escapeHtml(psychAll.cascade_pct)}%</div>`
+    : "";
+
   const box = document.getElementById("psych-summary");
   box.innerHTML = `
     <div class="grid-2">
-      <div class="kpi-card"><div class="kpi-label">Первый зевок (медиана)</div><div class="kpi-value">${psych.first_blunder_move || "—"} ход</div></div>
-      <div class="kpi-card"><div class="kpi-label">Каскад ошибок (≤5 ходов)</div><div class="kpi-value c-red">${psych.cascade_pct ?? 0}%</div></div>
+      <div class="kpi-card">
+        <div class="kpi-label">Первый зевок (медиана)</div>
+        <div class="kpi-value">${escapeHtml(psych.first_blunder_move || "—")} ход</div>
+        ${allFirstSub}
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Каскад ошибок (≤5 ходов)</div>
+        <div class="kpi-value c-red">${escapeHtml(psych.cascade_pct ?? 0)}%</div>
+        ${allCascSub}
+      </div>
     </div>
     <div style="display:flex; flex-direction:column; gap:8px;">
       ${patternItemsHtml || "<div class='kpi-sub'>В выбранном периоде ошибок по паттернам не зафиксировано.</div>"}
@@ -1299,37 +1743,51 @@ function renderPsychology(psych) {
   });
 }
 
-function renderTime(t, nGames, mg) {
+function renderTime(t, slices, mg, mgAll) {
+  const { clean, all, nClean, nAll, isFallback } = slices;
   const buckets = mg?.buckets || {};
+  const allBuckets = mgAll?.buckets || {};
   const stageCards = Object.keys(buckets)
-    .map(
-      (k) => `<div class="kpi-card">
+    .map((k) => {
+      const ab = allBuckets[k];
+      const allLine = ab ? ` • все: ${(Number(ab.avg_time) || 0).toFixed(2)} с (${ab.blunders || 0})` : "";
+      return `<div class="kpi-card">
         <div class="kpi-label">Ходы ${escapeHtml(k)}</div>
-        <div class="kpi-value c-amber">${(buckets[k].avg_time || 0).toFixed(2)} с</div>
-        <div class="kpi-sub">Зевков: ${buckets[k].blunders || 0}</div>
-      </div>`
-    )
+        <div class="kpi-value c-amber">${(Number(buckets[k].avg_time) || 0).toFixed(2)} с</div>
+        <div class="kpi-sub">Зевков: ${escapeHtml(buckets[k].blunders || 0)}${escapeHtml(allLine)}</div>
+      </div>`;
+    })
     .join("");
+
+  const freezeTxt = formatFreezeDisplay(t, "window");
+  const avgTimeAll = t.avg_move_time_all ?? all?.avg_move_time;
+  const avgTimeSub = avgTimeAll !== undefined
+    ? `Без лагов • все: ${avgTimeAll} с`
+    : "По партиям без лагов";
+
+  const cleanFlagsNote = clean.timeout_count !== undefined
+    ? ` • чист.: ${clean.timeout_count}${isFallback ? "*" : ""} из ${clean.n_games ?? nClean}`
+    : "";
 
   document.getElementById("time-summary").innerHTML = `
     <div class="kpi-card">
       <div class="kpi-label">Просрочки времени</div>
-      <div class="kpi-value c-red">${t.timeout_pct ?? 0}%</div>
-      <div class="kpi-sub">${t.timeout_count ?? 0} из ${nGames} • на +3.0: ${t.timeout_plus3_count ?? 0}</div>
+      <div class="kpi-value c-red">${escapeHtml(t.timeout_pct ?? 0)}%</div>
+      <div class="kpi-sub">${escapeHtml(t.timeout_count ?? 0)} из ${escapeHtml(nAll)} • на +3.0: ${escapeHtml(t.timeout_plus3_count ?? 0)}${escapeHtml(cleanFlagsNote)}</div>
     </div>
     <div class="kpi-card">
       <div class="kpi-label">Среднее время на ход</div>
-      <div class="kpi-value c-cyan">${t.avg_move_time ?? "—"} с</div>
-      <div class="kpi-sub">По партиям без лагов</div>
+      <div class="kpi-value c-cyan">${escapeHtml(t.avg_move_time ?? "—")} с</div>
+      <div class="kpi-sub">${escapeHtml(avgTimeSub)}</div>
     </div>
     <div class="kpi-card">
       <div class="kpi-label">Лаг-партии</div>
-      <div class="kpi-value c-amber">${t.lag_pct ?? 0}%</div>
-      <div class="kpi-sub">${t.lag_games ?? 0} парт. • ср. лаг ${t.avg_lag_sec ?? 0} с (пик ${t.max_freeze_sec ?? 0} с)</div>
+      <div class="kpi-value c-amber">${escapeHtml(t.lag_pct ?? 0)}%</div>
+      <div class="kpi-sub">${escapeHtml(t.lag_games ?? 0)} из ${escapeHtml(nAll)} • ср. лаг ${escapeHtml(t.avg_lag_sec ?? 0)} с • пик ${escapeHtml(freezeTxt)}</div>
     </div>
     <div class="kpi-card">
       <div class="kpi-label">Влияние лага на результат</div>
-      <div class="kpi-value" style="font-size:18px;">${t.win_no_lag_pct ?? 0}% vs ${t.win_lag_pct ?? 0}%</div>
+      <div class="kpi-value" style="font-size:18px;">${escapeHtml(t.win_no_lag_pct ?? 0)}% vs ${escapeHtml(t.win_lag_pct ?? 0)}%</div>
       <div class="kpi-sub">Очки без лага vs с лагом</div>
     </div>
     ${stageCards}
@@ -1348,8 +1806,8 @@ function renderRatingBuckets() {
     .map(
       (b) => `<tr>
         <td class="mono">${escapeHtml(b.bucket)}</td>
-        <td class="num">${b.games}</td>
-        <td class="num ${b.win_pct < 40 ? "c-red" : b.win_pct >= 55 ? "c-green" : ""}">${b.win_pct}%</td>
+        <td class="num">${escapeHtml(b.games)}</td>
+        <td class="num ${b.win_pct < 40 ? "c-red" : b.win_pct >= 55 ? "c-green" : ""}">${escapeHtml(b.win_pct)}%</td>
       </tr>`
     )
     .join("");
@@ -1364,35 +1822,45 @@ function renderOpponentsTable(oppData, winKey) {
   }
   const tbody = document.getElementById("opponents-tbody");
   if (!list.length) {
-    tbody.innerHTML = `<tr><td colspan="4" class="kpi-sub">За период «${winTitle}» неудобных соперников не найдено.</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="4" class="kpi-sub">За период «${escapeHtml(winTitle)}» неудобных соперников не найдено.</td></tr>`;
     return;
   }
   tbody.innerHTML = list
     .map(
       (o) => `<tr class="clickable" data-opp="${escapeHtml(o.opponent)}">
-        <td><b>${escapeHtml(o.opponent)}</b> <span class="kpi-sub">(${o.wins}W/${o.draws}D/${o.losses}L)</span></td>
-        <td class="num">${o.games}</td>
-        <td class="num c-red">${o.score_pct}%</td>
-        <td class="num">${o.avg_acpl}</td>
+        <td><b>${escapeHtml(o.opponent)}</b> <span class="kpi-sub">(${escapeHtml(o.wins)}W/${escapeHtml(o.draws)}D/${escapeHtml(o.losses)}L)</span></td>
+        <td class="num">${escapeHtml(o.games)}</td>
+        <td class="num c-red">${escapeHtml(o.score_pct)}%</td>
+        <td class="num">${escapeHtml(o.avg_acpl)}</td>
       </tr>`
     )
     .join("");
 }
 
 async function openOpponentDrawer(oppName) {
+  state.drawerSeq += 1;
+  const dSeq = state.drawerSeq;
   const winTitle = WIN_LABELS[state.activeWindow] || state.activeWindow;
   openDrawer(`Соперник: ${oppName} (${winTitle})`);
   const body = document.getElementById("drawer-body");
   body.innerHTML = `<div class="kpi-sub">Загрузка партий...</div>`;
 
-  const data = await api().get_opponent_games(oppName, state.activeWindow);
-  const games = data.games || [];
+  let data;
+  try {
+    data = await api().get_opponent_games(oppName, state.activeWindow);
+  } catch (err) {
+    if (dSeq !== state.drawerSeq) return;
+    body.innerHTML = `<div class="alert-item danger">Ошибка загрузки: ${escapeHtml(err?.message || err)}</div>`;
+    return;
+  }
+  if (dSeq !== state.drawerSeq) return;
+  const games = data?.games || [];
 
   body.innerHTML = `
     <div class="grid-3" style="margin-bottom:14px;">
-      <div class="kpi-card"><div class="kpi-label">Партий</div><div class="kpi-value" style="font-size:20px;">${data.total}</div></div>
-      <div class="kpi-card"><div class="kpi-label">Счёт</div><div class="kpi-value" style="font-size:18px;">+${data.wins} =${data.draws} −${data.losses}</div></div>
-      <div class="kpi-card"><div class="kpi-label">Очки %</div><div class="kpi-value c-red" style="font-size:20px;">${data.score_pct}%</div></div>
+      <div class="kpi-card"><div class="kpi-label">Партий</div><div class="kpi-value" style="font-size:20px;">${escapeHtml(data?.total ?? 0)}</div></div>
+      <div class="kpi-card"><div class="kpi-label">Счёт</div><div class="kpi-value" style="font-size:18px;">+${escapeHtml(data?.wins ?? 0)} =${escapeHtml(data?.draws ?? 0)} −${escapeHtml(data?.losses ?? 0)}</div></div>
+      <div class="kpi-card"><div class="kpi-label">Очки %</div><div class="kpi-value c-red" style="font-size:20px;">${escapeHtml(data?.score_pct ?? 0)}%</div></div>
     </div>
     <div id="opp-games-list">
       ${games
@@ -1400,7 +1868,7 @@ async function openOpponentDrawer(oppName) {
           (g) => `<div class="alert-item ${g.score_num === 0 ? "danger" : g.score_num === 1 ? "info" : "warn"}" style="margin-bottom:8px; display:flex; justify-content:space-between; align-items:center; gap:8px;">
             <div>
               <div><b>${escapeHtml(g.date_str)}</b> • ${g.my_color === "white" ? "Белые" : "Чёрные"} • <b>${escapeHtml(g.my_score)}</b> ${escapeHtml(g.reason_label || "")}</div>
-              <div class="mono" style="font-size:12px; opacity:0.85;">Рейт.: ${g.opp_rating} • ACPL: ${g.acpl} • Зевков: ${g.blunders_count ?? 0}</div>
+              <div class="mono" style="font-size:12px; opacity:0.85;">Рейт.: ${escapeHtml(g.opp_rating)} • ACPL: ${escapeHtml(g.acpl)} • Зевков: ${escapeHtml(g.blunders_count ?? 0)}</div>
             </div>
             ${g.url ? `<button class="btn" data-inspect-game="${escapeHtml(g.url)}">Разбор →</button>` : ""}
           </div>`
@@ -1421,7 +1889,7 @@ async function openOpponentDrawer(oppName) {
 // --- ИНТЕРАКТИВНЫЙ РАЗБОР ПАРТИЙ ---
 function ensureReviewBoard() {
   if (!state.rev.board) {
-    state.rev.board = createBoardInstance("review-board");
+    state.rev.board = createBoardInstance("review-board", { animationDuration: 150 });
   }
 }
 
@@ -1431,16 +1899,16 @@ function renderRecentGames(games, winKey) {
   if (titleEl) titleEl.textContent = `Партии за ${winTitle} (${games.length})`;
   const tbody = document.getElementById("recent-games-tbody");
   if (!games.length) {
-    tbody.innerHTML = `<tr><td colspan="4" class="kpi-sub">За период «${winTitle}» партий нет.</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="4" class="kpi-sub">За период «${escapeHtml(winTitle)}» партий нет.</td></tr>`;
     return;
   }
   tbody.innerHTML = games
     .map(
       (g) => `<tr class="clickable" data-url="${escapeHtml(g.url || "")}">
         <td><div>${escapeHtml(g.opponent || "Соперник")}</div><div class="kpi-sub">${escapeHtml(g.date_str || "")}</div></td>
-        <td class="num">${g.opp_rating || "—"}</td>
+        <td class="num">${escapeHtml(g.opp_rating || "—")}</td>
         <td class="num ${g.my_score === "1" ? "c-green" : g.my_score === "0" ? "c-red" : ""}"><b>${escapeHtml(g.my_score)}</b><div class="kpi-sub">${escapeHtml(g.reason_label || "")}</div></td>
-        <td class="num">${g.acpl ?? "—"}</td>
+        <td class="num">${escapeHtml(g.acpl ?? "—")}</td>
       </tr>`
     )
     .join("");
@@ -1484,48 +1952,74 @@ function renderReviewEvalChart(evals) {
   });
 }
 
-function renderReviewPly(idx) {
+function updateReviewEvalBar(evCp) {
+  const fillEl = document.getElementById("review-eval-fill");
+  const badgeEl = document.getElementById("review-eval-badge");
+  if (!fillEl || !badgeEl) return;
+  if (evCp !== null && evCp !== undefined && evCp !== "" && !Number.isNaN(Number(evCp))) {
+    const num = Number(evCp);
+    const clamped = Math.max(-2500, Math.min(2500, num));
+    const pct = 50 + 50 * (2 / (1 + Math.exp(-0.004 * clamped)) - 1);
+    fillEl.style.height = `${pct.toFixed(1)}%`;
+    badgeEl.textContent = `${num / 100 >= 0 ? "+" : ""}${(num / 100).toFixed(1)}`;
+  } else {
+    fillEl.style.height = "50%";
+    badgeEl.textContent = "—";
+  }
+}
+
+function updateReviewActiveChip(scrollIntoView = true) {
+  let activeChip = null;
+  document.querySelectorAll("#review-moves .move-chip").forEach((ch) => {
+    const isActive = Number(ch.dataset.ply) === state.rev.plyIdx;
+    ch.classList.toggle("active", isActive);
+    if (isActive) activeChip = ch;
+  });
+  if (scrollIntoView && activeChip && typeof activeChip.scrollIntoView === "function") {
+    activeChip.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }
+}
+
+function renderReviewPly(idx, animated = true) {
   ensureReviewBoard();
   const plies = state.rev.plies;
   if (!plies.length) return;
+  state.rev.sfSeq += 1;
   state.rev.plyIdx = Math.max(0, Math.min(idx, plies.length - 1));
   const cur = plies[state.rev.plyIdx];
 
   clearOverlays(state.rev.board);
-  state.rev.board.setPosition(cur.fen, true);
+  state.rev.board?.setPosition(cur.fen, animated);
   if (cur.uci) {
     const isBlunder = state.rev.blunders.some((b) => b.fen === cur.prevFen && b.played_uci === cur.uci);
     drawArrow(state.rev.board, cur.uci, isBlunder ? ARROW_TYPE.danger : ARROW_TYPE.default);
   }
 
-  // Eval Bar по evalHistory если есть
-  const evCp = cur.evalCp;
-  if (evCp !== null && evCp !== undefined && !Number.isNaN(Number(evCp))) {
-    const clamped = Math.max(-2500, Math.min(2500, Number(evCp)));
-    const pct = 50 + 50 * (2 / (1 + Math.exp(-0.004 * clamped)) - 1);
-    document.getElementById("review-eval-fill").style.height = `${pct.toFixed(1)}%`;
-    document.getElementById("review-eval-badge").textContent = `${(Number(evCp) / 100 >= 0 ? "+" : "")}${(Number(evCp) / 100).toFixed(1)}`;
-  } else {
-    document.getElementById("review-eval-fill").style.height = "50%";
-    document.getElementById("review-eval-badge").textContent = "—";
-  }
-
-  document.querySelectorAll("#review-moves .move-chip").forEach((ch) => {
-    ch.classList.toggle("active", Number(ch.dataset.ply) === state.rev.plyIdx);
-  });
+  updateReviewEvalBar(cur.evalCp);
+  updateReviewActiveChip(true);
   renderSfLines("review-sf-lines", [], state.rev.board);
 }
 
 async function loadGameReviewDetails(gameUrl) {
   ensureReviewBoard();
-  const rev = await api().get_game_review(gameUrl);
+  state.rev.gameSeq += 1;
+  state.rev.sfSeq += 1;
+  const gSeq = state.rev.gameSeq;
+
+  let rev;
+  try {
+    rev = await api().get_game_review(gameUrl);
+  } catch (err) {
+    if (gSeq !== state.rev.gameSeq) return;
+    document.getElementById("review-blunders").innerHTML =
+      `<div class="alert-item danger">Ошибка загрузки партии: ${escapeHtml(err?.message || err)}</div>`;
+    return;
+  }
+  if (gSeq !== state.rev.gameSeq) return;
+
   const gInfo = rev.game || {};
   state.rev.game = gInfo;
-  state.rev.blunders = (rev.blunders || []).map((b) => ({
-    ...b,
-    played_uci: normalizeUciWithChess(b.fen, b.played_uci),
-    best_uci: normalizeUciWithChess(b.fen, b.best_uci),
-  }));
+  state.rev.blunders = (rev.blunders || []).map(normalizeTask);
 
   document.getElementById("review-title").textContent = `${gInfo.opponent || "Партия"} (${gInfo.my_score || "—"})`;
   document.getElementById("review-meta").textContent = `${gInfo.reason_label || ""} • ${gInfo.date_str || ""} • ACPL: ${gInfo.acpl ?? "—"}`;
@@ -1542,18 +2036,19 @@ async function loadGameReviewDetails(gameUrl) {
     const replay = createChess();
     hist.forEach((mv, i) => {
       const prevFen = replay.fen();
-      replay.move(mv);
+      const moved = moveSafe(replay, mv);
+      if (!moved) return;
       plies.push({
         fen: replay.fen(),
         prevFen,
-        san: mv.san,
-        uci: `${mv.from}${mv.to}${mv.promotion || ""}`,
+        san: moved.san,
+        uci: `${moved.from}${moved.to}${moved.promotion || ""}`,
         evalCp: state.rev.evalHistory[i] !== undefined ? state.rev.evalHistory[i] : null,
       });
     });
   }
   state.rev.plies = plies;
-  state.rev.board.setOrientation(gInfo.my_color === "black" ? COLOR.black : COLOR.white);
+  state.rev.board?.setOrientation(gInfo.my_color === "black" ? COLOR.black : COLOR.white);
 
   const movesEl = document.getElementById("review-moves");
   movesEl.innerHTML = plies
@@ -1568,7 +2063,7 @@ async function loadGameReviewDetails(gameUrl) {
     ch.onclick = () => renderReviewPly(Number(ch.dataset.ply));
   });
 
-  renderReviewPly(0);
+  renderReviewPly(0, false);
 
   const container = document.getElementById("review-blunders");
   container.innerHTML =
@@ -1578,7 +2073,7 @@ async function loadGameReviewDetails(gameUrl) {
           <div>Ход ${escapeHtml(b.ply || "?")}: <b>${escapeHtml(b.played_label || b.played_uci || "?")}</b> вместо <b>${escapeHtml(b.best_label || b.best_uci || "?")}</b> (${escapeHtml(labelPattern(b.pattern_tag))})</div>
           <div style="display:flex; gap:6px;">
             ${b.fen ? `<button class="btn" data-rev-jump="${idx}">На доску</button>` : ""}
-            ${b.fen ? `<button class="btn btn-primary" data-rev-train="${idx}">В тренажёр →</button>` : ""}
+            ${b.fen && b.best_uci ? `<button class="btn btn-primary" data-rev-train="${idx}">В тренажёр →</button>` : ""}
           </div>
         </div>`
       )
@@ -1588,10 +2083,16 @@ async function loadGameReviewDetails(gameUrl) {
     btn.onclick = () => {
       const b = state.rev.blunders[Number(btn.dataset.revJump)];
       if (!b || !b.fen) return;
+      state.rev.sfSeq += 1;
       const plyIdx = state.rev.plies.findIndex((p) => p.prevFen === b.fen);
-      if (plyIdx > 0) state.rev.plyIdx = plyIdx - 1;
+      if (plyIdx > 0) {
+        state.rev.plyIdx = plyIdx - 1;
+        updateReviewActiveChip(true);
+        updateReviewEvalBar(state.rev.plies[state.rev.plyIdx]?.evalCp);
+      }
+      renderSfLines("review-sf-lines", [], state.rev.board);
       clearOverlays(state.rev.board);
-      state.rev.board.setPosition(b.fen, true);
+      state.rev.board?.setPosition(b.fen, false);
       if (b.played_uci) drawArrow(state.rev.board, b.played_uci, ARROW_TYPE.danger);
       if (b.best_uci) drawArrow(state.rev.board, b.best_uci, ARROW_TYPE.default);
     };
@@ -1599,13 +2100,15 @@ async function loadGameReviewDetails(gameUrl) {
 
   container.querySelectorAll("button[data-rev-train]").forEach((btn) => {
     btn.onclick = () => {
+      const target = state.rev.blunders[Number(btn.dataset.revTrain)];
       const validList = state.rev.blunders.filter((x) => x.fen && x.best_uci);
       if (!validList.length) return;
+      const targetIdx = validList.indexOf(target);
       state.deck = validList;
       state.deckFilterLabel = "Разбор партии";
       switchTab("trainer");
       renderDeckPills();
-      loadTask(Math.min(Number(btn.dataset.revTrain), validList.length - 1));
+      loadTask(targetIdx >= 0 ? targetIdx : 0);
     };
   });
 }
@@ -1623,7 +2126,8 @@ function bindEvents() {
   document.getElementById("btn-compact").addEventListener("click", async () => {
     state.compactMode = !state.compactMode;
     document.body.classList.toggle("compact-mode", state.compactMode);
-    await api().set_compact_mode(state.compactMode);
+    await api()?.set_compact_mode?.(state.compactMode);
+    resizeChartsForTab(state.activeTab);
   });
 
   document.getElementById("btn-sound").addEventListener("click", () => {
@@ -1637,22 +2141,31 @@ function bindEvents() {
   if (impBtn) impBtn.addEventListener("click", () => window.AndroidBridge?.importDatabase());
 
   document.getElementById("btn-refresh").addEventListener("click", async (e) => {
-    e.target.disabled = true;
-    e.target.textContent = "⏳ Расчёт...";
-    const res = await api().run_pipeline_async();
-    if (!res.started) {
-      e.target.disabled = false;
-      e.target.textContent = "↻ Обновить";
-      alert(res.error || "Не удалось запустить пайплайн");
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    btn.textContent = "⏳ Расчёт...";
+    try {
+      const res = await api().run_pipeline_async();
+      if (!res?.started) {
+        btn.disabled = false;
+        btn.textContent = "↻ Обновить";
+        alert(res?.error || "Не удалось запустить пайплайн");
+      }
+    } catch (err) {
+      btn.disabled = false;
+      btn.textContent = "↻ Обновить";
+      alert(err?.message || "Не удалось запустить пайплайн");
     }
   });
 
   window.onPipelineFinished = async (res) => {
     const btn = document.getElementById("btn-refresh");
-    btn.disabled = false;
-    btn.textContent = "↻ Обновить";
-    if (res.ok) await window.__reloadAllData();
-    else alert("Ошибка пайплайна:\n" + (res.log || ""));
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = "↻ Обновить";
+    }
+    if (res?.ok) await window.__reloadAllData();
+    else alert("Ошибка пайплайна:\n" + (res?.log || ""));
   };
 
   // Тренажёр
@@ -1669,29 +2182,43 @@ function bindEvents() {
   document.getElementById("btn-retry-task").addEventListener("click", () => {
     const task = state.deck[state.taskIdx];
     if (!task) return;
+    if (state.trainerMode === "A") {
+      loadTask(state.taskIdx);
+      return;
+    }
+    clearTimeout(state.replyTimeout);
+    state.taskSeq += 1;
     state.chess = createChess(state.currentFen);
     clearOverlays(state.board);
-    state.board.setPosition(state.currentFen, false);
+    state.board?.setPosition(state.currentFen, false);
     state.busyChecking = false;
     attachUserBoardInput(task);
     document.getElementById("trainer-feedback").className = "alert-item info";
     document.getElementById("trainer-feedback").textContent = `Позиция на ходе №${state.stepNum} готова к повторному ходу.`;
   });
   document.getElementById("btn-sf").addEventListener("click", async () => {
+    const seq = state.taskSeq;
     const fen = state.currentFen || state.deck[state.taskIdx]?.fen || START_FEN;
     const fb = document.getElementById("trainer-feedback");
     fb.className = "alert-item info";
     fb.textContent = "⚙️ Stockfish считает 3 линии (глубина 16)...";
-    const res = await api().analyze_position(fen, 16);
-    if (res.ok) {
-      updateTrainerEval(res.eval_bar_pct, res.eval_text);
-      fb.textContent = `Stockfish: ${res.best_san || res.best_uci} • Оценка: ${res.eval_text}`;
-      clearOverlays(state.board);
-      drawArrow(state.board, res.best_uci, ARROW_TYPE.default);
-      renderSfLines("trainer-sf-lines", res.lines || [], state.board);
-    } else {
+    try {
+      const res = await api().analyze_position(fen, 16);
+      if (seq !== state.taskSeq) return;
+      if (res?.ok) {
+        updateTrainerEval(res.eval_bar_pct, res.eval_text);
+        fb.textContent = `Stockfish: ${res.best_san || res.best_uci} • Оценка: ${res.eval_text}`;
+        clearOverlays(state.board);
+        drawArrow(state.board, res.best_uci, ARROW_TYPE.default);
+        renderSfLines("trainer-sf-lines", res.lines || [], state.board);
+      } else {
+        fb.className = "alert-item danger";
+        fb.textContent = `Ошибка Stockfish: ${res?.error || "неизвестно"}`;
+      }
+    } catch (err) {
+      if (seq !== state.taskSeq) return;
       fb.className = "alert-item danger";
-      fb.textContent = `Ошибка Stockfish: ${res.error}`;
+      fb.textContent = `Ошибка Stockfish: ${err?.message || err}`;
     }
   });
   document.getElementById("btn-prev-task").addEventListener("click", () => loadTask(state.taskIdx - 1));
@@ -1702,13 +2229,16 @@ function bindEvents() {
   document.querySelectorAll("#mode-a-controls button").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const t = state.deck[state.taskIdx];
+      if (!t) return;
       const status = btn.dataset.rate;
       const elapsed = Math.round(performance.now() - state.taskStartMs);
       t.status = status;
       const dItem = state.dailyDeck.find((d) => d.fen === t.fen);
       if (dItem) dItem.status = status;
       state.sessionDirty = true;
-      await api().save_trainer_result(t.fen, t.best_uci, "A", status, null, elapsed);
+      try {
+        await api().save_trainer_result(t.fen, t.best_uci, "A", status, null, elapsed);
+      } catch (_) {}
       loadTask(state.taskIdx + 1);
     });
   });
@@ -1747,14 +2277,19 @@ function bindEvents() {
   document.getElementById("btn-rev-sf").addEventListener("click", async () => {
     const cur = state.rev.plies[state.rev.plyIdx];
     if (!cur?.fen) return;
-    const res = await api().analyze_position(cur.fen, 16);
-    if (res.ok) {
-      document.getElementById("review-eval-fill").style.height = `${res.eval_bar_pct}%`;
-      document.getElementById("review-eval-badge").textContent = res.eval_text;
-      clearOverlays(state.rev.board);
-      drawArrow(state.rev.board, res.best_uci, ARROW_TYPE.default);
-      renderSfLines("review-sf-lines", res.lines || [], state.rev.board);
-    }
+    state.rev.sfSeq += 1;
+    const sfSeq = state.rev.sfSeq;
+    try {
+      const res = await api().analyze_position(cur.fen, 16);
+      if (sfSeq !== state.rev.sfSeq) return;
+      if (res?.ok) {
+        document.getElementById("review-eval-fill").style.height = `${res.eval_bar_pct}%`;
+        document.getElementById("review-eval-badge").textContent = res.eval_text;
+        clearOverlays(state.rev.board);
+        drawArrow(state.rev.board, res.best_uci, ARROW_TYPE.default);
+        renderSfLines("review-sf-lines", res.lines || [], state.rev.board);
+      }
+    } catch (_) {}
   });
 
   document.getElementById("drawer-close").addEventListener("click", closeDrawer);
@@ -1786,6 +2321,7 @@ function openDrawer(title) {
 }
 
 function closeDrawer() {
+  state.drawerSeq += 1;
   document.getElementById("detail-drawer").classList.remove("open");
   document.getElementById("drawer-backdrop").classList.remove("open");
 }

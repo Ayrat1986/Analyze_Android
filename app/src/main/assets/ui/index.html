@@ -1,5 +1,5 @@
 <!-- File: app/src/main/assets/ui/index.html -->
-<!-- Version: v30.2 -->
+<!-- Version: v30.3 -->
 <!-- Date: 2026-12-17 -->
 <!DOCTYPE html>
 <html lang="ru">
@@ -168,12 +168,33 @@
             <div class="kpi-card">
               <div class="kpi-label">Риск просадки Δ</div>
               <div class="kpi-value" id="kpi-delta">—</div>
-              <div class="kpi-sub">CombR − Дом</div>
+              <div class="kpi-sub" id="kpi-delta-sub">CombR − Дом</div>
             </div>
             <div class="kpi-card">
               <div class="kpi-label">Индекс Охотника</div>
               <div class="kpi-value c-amber" id="kpi-hunter">—</div>
               <div class="kpi-sub" id="kpi-hunter-pct">Охотник: —% партий</div>
+            </div>
+          </div>
+
+          <!-- Двойной срез: чистые партии без лага vs все партии окна (как в 00_INDEX.txt) -->
+          <div class="card" id="dual-slice-card" style="display:none; margin-bottom:12px;">
+            <div class="card-title">
+              <span>Сравнение срезов: без лагов vs все партии (Индекс)</span>
+              <span class="mono kpi-sub" id="dual-slice-counts">—</span>
+            </div>
+            <div class="alert-item warn" id="overview-fallback-note" style="display:none; margin-bottom:10px;"></div>
+            <div style="overflow-x:auto;">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Показатель</th>
+                    <th class="num" id="dual-col-clean">Без лагов</th>
+                    <th class="num" id="dual-col-all">Все (Индекс)</th>
+                  </tr>
+                </thead>
+                <tbody id="dual-slice-tbody"></tbody>
+              </table>
             </div>
           </div>
 
