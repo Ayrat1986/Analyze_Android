@@ -8,21 +8,31 @@ from pathlib import Path
 from typing import Any
 
 import app as desktop_app
-import build_ui_data
 
 _API_INSTANCE: desktop_app.DesktopAPI | None = None
 _BASE_PATH: Path | None = None
+
+
+def _ensure_src_paths() -> None:
+    if _BASE_PATH is None:
+        return
+    for sub in ("src", "pipeline", "py_project/src"):
+        p = _BASE_PATH / sub
+        if p.exists() and str(p) not in sys.path:
+            sys.path.insert(0, str(p))
+
+
+def _get_build_ui_data() -> Any:
+    _ensure_src_paths()
+    import build_ui_data  # noqa: PLC0415
+    return build_ui_data
 
 
 def init_backend(files_dir: str, stockfish_so_path: str) -> None:
     global _API_INSTANCE, _BASE_PATH
     base = Path(files_dir)
     _BASE_PATH = base
-
-    for sub in ("src", "pipeline"):
-        p = base / sub
-        if p.exists() and str(p) not in sys.path:
-            sys.path.insert(0, str(p))
+    _ensure_src_paths()
 
     desktop_app.BASE_DIR = base
     desktop_app.DB_PATH = base / "data" / "chess.db"
@@ -79,10 +89,13 @@ def _restore_local_table(
 
 
 def rebuild_snapshots() -> dict[str, Any]:
+    if _API_INSTANCE is None:
+        return {"ok": False, "log": "Backend не инициализирован"}
     db_path = desktop_app.DB_PATH
     if not db_path.exists():
         return {"ok": False, "log": "Файл data/chess.db не найден"}
     try:
+        build_ui_data = _get_build_ui_data()
         build_ui_data.build_and_export(db_path)
         return {"ok": True, "log": "Витрины ui_snapshots и колода пересчитаны"}
     except Exception as exc:
@@ -171,6 +184,7 @@ def _sync_db_from_github() -> tuple[bool, str]:
 
     # 5. Локально пересчитываем ui_snapshots и колоду задач v30.1
     try:
+        build_ui_data = _get_build_ui_data()
         build_ui_data.build_and_export(db_path)
     except Exception as exc:
         return True, f"База обновлена ({games_cnt} партий), но ошибка витрин: {exc}"

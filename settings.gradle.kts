@@ -14,5 +14,5 @@ dependencyResolutionManagement {
         maven { url = uri("https://chaquo.com/maven") }
     }
 }
-rootProject.name = "ChessAnalytics"
+rootProject.name = "Analytics"
 include(":app")
