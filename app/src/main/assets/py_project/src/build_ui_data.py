@@ -1,5 +1,5 @@
 # File: app/src/main/assets/py_project/src/build_ui_data.py
-# Version: v30.3
+# Version: v30.4
 # Date: 2026-12-17
 
 import json
@@ -29,7 +29,11 @@ WINDOWS_DAYS: dict[str, int | None] = {
     "365d": 365,
 }
 
-_ACTIVE_MOVE_RE = re.compile(r"[x+#]")
+# Эталон из analysis/dashboard_db.py (v28.1)
+_HUNTER_SCALE = 7.8 / 28.0
+_SAN_TOKEN_RE = re.compile(
+    r"^(?:O-O-O|O-O|[KQRBN]?[a-h]?[1-8]?x?[a-h][1-8](?:=[QRBN])?[+#]?)$"
+)
 _SQLITE_IN_CHUNK = 900
 
 
@@ -51,7 +55,7 @@ def _pick_col(cols: set[str], candidates: list[str], default: str = "NULL") -> s
     return default
 
 
-def _classify_blade(combr: int) -> str:
+def _classify_blade(combr: float) -> str:
     if combr >= 2650:
         return "🗡️ Острый Клинок"
     if combr >= 2550:
@@ -115,43 +119,48 @@ def _analyze_game_lags(move_times: list[float], db_is_lag: bool) -> tuple[bool, 
 
 
 def _extract_aggr_pct(pgn_raw: Any, is_white: bool) -> float | None:
+    """Парсит PGN 1-в-1 с analysis/dashboard_db.py: строгий фильтр SAN-токенов."""
     if not pgn_raw or not isinstance(pgn_raw, str):
         return None
-    body = re.sub(r"\{[^}]*\}", " ", pgn_raw.split("\n\n")[-1])
-    body = re.sub(r"\d+\.(?:\.\.)?", " ", body)
-    tokens = [t for t in body.split() if t and t not in ("1-0", "0-1", "1/2-1/2", "*") and not t.startswith("$")]
+    body = re.sub(r"\[[^\]]*\]", " ", pgn_raw)
+    body = re.sub(r"\{[^}]*\}", " ", body)
+    body = re.sub(r"\b\d+\.(?:\.\.)?", " ", body)
+    tokens = [t for t in body.split() if _SAN_TOKEN_RE.match(t)]
     my_moves = tokens[0::2] if is_white else tokens[1::2]
     if not my_moves:
         return None
-    return 100.0 * sum(1 for m in my_moves if _ACTIVE_MOVE_RE.search(m)) / len(my_moves)
+    aggr_moves = sum(1 for m in my_moves if ("x" in m or "+" in m or "#" in m))
+    return (aggr_moves / len(my_moves)) * 100.0
 
 
 def _fetch_blunders_by_game(
     conn: sqlite3.Connection,
     g_urls: list[Any],
     b_cols: set[str],
-) -> dict[Any, list[tuple[int, str]]]:
+) -> dict[Any, list[tuple[int, str, int]]]:
     if not b_cols or not g_urls:
         return {}
     b_url_col = _pick_col(b_cols, ["game_url", "url"])
     ply_col = _pick_col(b_cols, ["move_num", "ply", "move_number"], "0")
     tag_col = _pick_col(b_cols, ["pattern_tag", "tag"], "'blunder'")
+    berserk_col = "COALESCE(is_berserk, 0)" if "is_berserk" in b_cols else "0"
     my_b_filter = "AND is_my_blunder = 1" if "is_my_blunder" in b_cols else ""
 
-    by_game: dict[Any, list[tuple[int, str]]] = {}
+    by_game: dict[Any, list[tuple[int, str, int]]] = {}
     unique_urls = list(dict.fromkeys(g_urls))
     for i in range(0, len(unique_urls), _SQLITE_IN_CHUNK):
         chunk = unique_urls[i : i + _SQLITE_IN_CHUNK]
         placeholders = ",".join("?" for _ in chunk)
         rows = conn.execute(
-            f"SELECT {b_url_col} AS g_url, {ply_col} AS move_no, {tag_col} AS tag "
+            f"SELECT {b_url_col} AS g_url, {ply_col} AS move_no, {tag_col} AS tag, "
+            f"{berserk_col} AS is_berserk "
             f"FROM blunders WHERE {b_url_col} IN ({placeholders}) {my_b_filter} "
             f"ORDER BY {ply_col} ASC",
             chunk,
         ).fetchall()
         for b in rows:
             by_game.setdefault(b["g_url"], []).append(
-                (int(b["move_no"] or 0), str(b["tag"] or "blunder"))
+                (int(b["move_no"] or 0), str(b["tag"] or "blunder"), int(b["is_berserk"] or 0))
             )
     return by_game
 
@@ -159,7 +168,7 @@ def _fetch_blunders_by_game(
 def _compute_subset_metrics(
     subset: list[dict[str, Any]],
     cur_rating: int,
-    blunders_by_game_all: dict[Any, list[tuple[int, str]]],
+    blunders_by_game_all: dict[Any, list[tuple[int, str, int]]],
 ) -> dict[str, Any]:
     n_games = len(subset)
     if n_games == 0:
@@ -180,32 +189,43 @@ def _compute_subset_metrics(
     ratings = [g["my_rating"] for g in subset]
     opps = [g["opp_rating"] for g in subset]
     scores = [g["score"] for g in subset]
-    acpls = sorted(g["acpl"] for g in subset if g["acpl"] is not None)
+    acpls_all = [g["acpl"] for g in subset if g["acpl"] is not None]
+    acpls_pos = sorted(a for a in acpls_all if a > 0)
 
     home_rating = round(sum(ratings) / n_games)
     avg_opp = sum(opps) / n_games
     win_rate = sum(scores) / n_games
     perf = round(avg_opp + 800.0 * (win_rate - 0.5))
 
-    p10, p50, p90 = _percentile(acpls, 0.10), _percentile(acpls, 0.50), _percentile(acpls, 0.90)
-    avg_acpl = round(sum(acpls) / len(acpls), 1) if acpls else 57.7
-    std_acpl = round(statistics.pstdev(acpls), 1) if len(acpls) > 1 else 0.0
+    p10 = _percentile(acpls_pos, 0.10)
+    p50 = _percentile(acpls_pos, 0.50)
+    p90 = _percentile(acpls_pos, 0.90)
+    avg_acpl_raw = (sum(acpls_all) / len(acpls_all)) if acpls_all else 57.7
+    avg_acpl = round(avg_acpl_raw, 1)
+    std_acpl = round(statistics.pstdev(acpls_pos), 1) if len(acpls_pos) > 1 else 0.0
 
     plus3_games = [g for g in subset if g["had_plus3"]]
     sliv_plus3 = [g for g in plus3_games if g["score"] == 0.0]
-    sliv_plus3_pct = round(100.0 * len(sliv_plus3) / len(plus3_games), 1) if plus3_games else 34.8
+    sliv_plus3_pct_raw = (100.0 * len(sliv_plus3) / len(plus3_games)) if plus3_games else 34.8
+    sliv_plus3_pct = round(sliv_plus3_pct_raw, 1)
 
     subset_timeouts = sum(1 for g in subset if g["is_timeout_loss"])
     subset_timeouts_plus3 = sum(1 for g in subset if g["is_timeout_loss"] and g["had_plus3"])
     subset_timeout_pct = round(100.0 * subset_timeouts / n_games, 1)
 
     all_t = [t for g in subset for t in g["move_times"]]
-    avg_t = round(sum(all_t) / len(all_t), 2) if all_t else 1.16
+    avg_t_raw = (sum(all_t) / len(all_t)) if all_t else 1.16
+    avg_t = round(avg_t_raw, 2)
 
     aggr_vals = [g["aggr_pct"] for g in subset if g["aggr_pct"] is not None]
-    active_pct = round(sum(aggr_vals) / len(aggr_vals), 1) if aggr_vals else 28.0
-    hunter_index = round(active_pct * 0.265, 2)
-    hunter_pct = round(100.0 * sum(1 for v in aggr_vals if (v * 0.265) > 8.0) / len(aggr_vals)) if aggr_vals else 36
+    if aggr_vals:
+        aggr_scores = [v * _HUNTER_SCALE for v in aggr_vals]
+        # Совпадает с calc_aggr_score_from_pgn (dashboard_db.py): округление только итога до 2 знаков
+        hunter_index = round(statistics.mean(aggr_scores), 2)
+        hunter_pct = round(100.0 * sum(1 for a in aggr_scores if a > 8.0) / len(aggr_scores))
+    else:
+        hunter_index = 7.8
+        hunter_pct = 36
 
     # Фазы и походный разбор миттельшпиля (Час X)
     phase_times: dict[str, list[float]] = {"opening": [], "middlegame": [], "endgame": []}
@@ -230,17 +250,18 @@ def _compute_subset_metrics(
     pattern_counts: dict[str, int] = {}
     bucket_blunders: dict[str, int] = {"11-15": 0, "16-20": 0, "21-25": 0, "26-30": 0}
     first_blunder_moves: list[int] = []
-    cascade_pct = 69.3
-    blunders_by_game_moves: dict[Any, list[int]] = {}
+    cascade_pct_raw = 69.3
+    all_moves_by_game: dict[Any, list[int]] = {}
+    cascade_moves_by_game: dict[Any, list[int]] = {}
 
     for g in subset:
         g_url = g["game_url"]
         if g_url is None or g_url not in blunders_by_game_all:
             continue
-        for m_no, tag in blunders_by_game_all[g_url]:
+        for m_no, tag, is_berserk in blunders_by_game_all[g_url]:
             pattern_counts[tag] = pattern_counts.get(tag, 0) + 1
             if m_no > 0:
-                blunders_by_game_moves.setdefault(g_url, []).append(m_no)
+                all_moves_by_game.setdefault(g_url, []).append(m_no)
                 if 11 <= m_no <= 15:
                     bucket_blunders["11-15"] += 1
                 elif 16 <= m_no <= 20:
@@ -249,21 +270,36 @@ def _compute_subset_metrics(
                     bucket_blunders["21-25"] += 1
                 elif 26 <= m_no <= 30:
                     bucket_blunders["26-30"] += 1
+            # Как в dashboard_kpis.py: каскад считается строго по не-берсерк партиям (is_berserk = 0)
+            if not is_berserk:
+                cascade_moves_by_game.setdefault(g_url, [])
+                if m_no > 0:
+                    cascade_moves_by_game[g_url].append(m_no)
 
-    if blunders_by_game_moves:
+    for moves_list in all_moves_by_game.values():
+        first_blunder_moves.append(min(moves_list))
+
+    if cascade_moves_by_game:
         casc_games = 0
-        for moves_list in blunders_by_game_moves.values():
+        for moves_list in cascade_moves_by_game.values():
             moves_sorted = sorted(moves_list)
-            first_blunder_moves.append(moves_sorted[0])
             if any(moves_sorted[i + 1] - moves_sorted[i] <= 5 for i in range(len(moves_sorted) - 1)):
                 casc_games += 1
-        cascade_pct = round(100.0 * casc_games / len(blunders_by_game_moves), 1)
+        cascade_pct_raw = 100.0 * casc_games / len(cascade_moves_by_game)
+    cascade_pct = round(cascade_pct_raw, 1)
 
-    game_r = round(3200.0 - 11.5 * avg_acpl)
-    speed_r = round(3200.0 - 575.0 * avg_t)
-    aggr_r = round(3200.0 - 255.0 * max(0.0, 10.0 - hunter_index))
-    state_r = round(3200.0 - (14.7 * sliv_plus3_pct + 2.25 * cascade_pct))
-    combr = round(0.25 * (game_r + speed_r + aggr_r + state_r))
+    # Расчёт 4 контуров и CombR от сырых float (без промежуточного округления)
+    game_r_raw = 3200.0 - 11.5 * avg_acpl_raw
+    speed_r_raw = 3200.0 - 575.0 * avg_t_raw
+    aggr_r_raw = 3200.0 - 255.0 * max(0.0, 10.0 - hunter_index)
+    state_r_raw = 3200.0 - (14.7 * sliv_plus3_pct_raw + 2.25 * cascade_pct_raw)
+    combr_raw = 0.25 * (game_r_raw + speed_r_raw + aggr_r_raw + state_r_raw)
+
+    game_r = round(game_r_raw)
+    speed_r = round(speed_r_raw)
+    aggr_r = round(aggr_r_raw)
+    state_r = round(state_r_raw)
+    combr = round(combr_raw)
 
     bucket_summary = {
         k: {
@@ -285,7 +321,7 @@ def _compute_subset_metrics(
             "acpl_avg": avg_acpl,
             "acpl_median": p50,
             "delta": combr - home_rating,
-            "blade": _classify_blade(combr),
+            "blade": _classify_blade(combr_raw),
         },
         "contours": {
             "game_r": game_r,
