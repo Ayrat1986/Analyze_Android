@@ -1,6 +1,6 @@
 # File: app/src/main/assets/py_project/src/build_ui_data.py
-# Version: v30.2
-# Date: 2026-12-16
+# Version: v30.3
+# Date: 2026-12-17
 
 import json
 import math
@@ -30,6 +30,7 @@ WINDOWS_DAYS: dict[str, int | None] = {
 }
 
 _ACTIVE_MOVE_RE = re.compile(r"[x+#]")
+_SQLITE_IN_CHUNK = 900
 
 
 def _connect(db_path: Path) -> sqlite3.Connection:
@@ -73,6 +74,10 @@ def _percentile(sorted_vals: list[float], q: float) -> float:
     return round(sorted_vals[lo] + (sorted_vals[hi] - sorted_vals[lo]) * (pos - lo), 1)
 
 
+def _format_freeze_display(max_freeze: float, max_excess: float) -> str:
+    return f"{max_freeze} с (сверх мед. {max_excess} с)"
+
+
 def _extract_move_times(clocks_raw: Any, is_white: bool, base_sec: float = 60.0) -> list[float]:
     if not clocks_raw:
         return []
@@ -95,15 +100,18 @@ def _extract_move_times(clocks_raw: Any, is_white: bool, base_sec: float = 60.0)
     return times
 
 
-def _analyze_game_lags(move_times: list[float], db_is_lag: bool) -> tuple[bool, float, float]:
+def _analyze_game_lags(move_times: list[float], db_is_lag: bool) -> tuple[bool, float, float, float]:
+    """Возвращает (has_lag, sum_delay_sec, max_move_time_sec, max_move_excess_over_median_sec)."""
     if not move_times:
-        return db_is_lag, 0.0, 0.0
+        return db_is_lag, 0.0, 0.0, 0.0
     med = statistics.median(move_times)
     thresh = max(5.0, 3.0 * med)
     delays = [t - med for t in move_times if t > thresh]
+    max_t = max(move_times)
+    max_excess = max(0.0, max_t - med)
     if delays:
-        return True, sum(delays), max(move_times)
-    return db_is_lag, 0.0, max(move_times)
+        return True, sum(delays), max_t, max_excess
+    return db_is_lag, 0.0, max_t, max_excess
 
 
 def _extract_aggr_pct(pgn_raw: Any, is_white: bool) -> float | None:
@@ -118,6 +126,199 @@ def _extract_aggr_pct(pgn_raw: Any, is_white: bool) -> float | None:
     return 100.0 * sum(1 for m in my_moves if _ACTIVE_MOVE_RE.search(m)) / len(my_moves)
 
 
+def _fetch_blunders_by_game(
+    conn: sqlite3.Connection,
+    g_urls: list[Any],
+    b_cols: set[str],
+) -> dict[Any, list[tuple[int, str]]]:
+    if not b_cols or not g_urls:
+        return {}
+    b_url_col = _pick_col(b_cols, ["game_url", "url"])
+    ply_col = _pick_col(b_cols, ["move_num", "ply", "move_number"], "0")
+    tag_col = _pick_col(b_cols, ["pattern_tag", "tag"], "'blunder'")
+    my_b_filter = "AND is_my_blunder = 1" if "is_my_blunder" in b_cols else ""
+
+    by_game: dict[Any, list[tuple[int, str]]] = {}
+    unique_urls = list(dict.fromkeys(g_urls))
+    for i in range(0, len(unique_urls), _SQLITE_IN_CHUNK):
+        chunk = unique_urls[i : i + _SQLITE_IN_CHUNK]
+        placeholders = ",".join("?" for _ in chunk)
+        rows = conn.execute(
+            f"SELECT {b_url_col} AS g_url, {ply_col} AS move_no, {tag_col} AS tag "
+            f"FROM blunders WHERE {b_url_col} IN ({placeholders}) {my_b_filter} "
+            f"ORDER BY {ply_col} ASC",
+            chunk,
+        ).fetchall()
+        for b in rows:
+            by_game.setdefault(b["g_url"], []).append(
+                (int(b["move_no"] or 0), str(b["tag"] or "blunder"))
+            )
+    return by_game
+
+
+def _compute_subset_metrics(
+    subset: list[dict[str, Any]],
+    cur_rating: int,
+    blunders_by_game_all: dict[Any, list[tuple[int, str]]],
+) -> dict[str, Any]:
+    n_games = len(subset)
+    if n_games == 0:
+        return {
+            "n_games": 0,
+            "kpi": {},
+            "contours": {},
+            "acpl_band": {},
+            "middlegame": {},
+            "psychology": {},
+            "avg_move_time": 0.0,
+            "timeout_count": 0,
+            "timeout_plus3_count": 0,
+            "timeout_pct": 0.0,
+            "plus3_games_count": 0,
+        }
+
+    ratings = [g["my_rating"] for g in subset]
+    opps = [g["opp_rating"] for g in subset]
+    scores = [g["score"] for g in subset]
+    acpls = sorted(g["acpl"] for g in subset if g["acpl"] is not None)
+
+    home_rating = round(sum(ratings) / n_games)
+    avg_opp = sum(opps) / n_games
+    win_rate = sum(scores) / n_games
+    perf = round(avg_opp + 800.0 * (win_rate - 0.5))
+
+    p10, p50, p90 = _percentile(acpls, 0.10), _percentile(acpls, 0.50), _percentile(acpls, 0.90)
+    avg_acpl = round(sum(acpls) / len(acpls), 1) if acpls else 57.7
+    std_acpl = round(statistics.pstdev(acpls), 1) if len(acpls) > 1 else 0.0
+
+    plus3_games = [g for g in subset if g["had_plus3"]]
+    sliv_plus3 = [g for g in plus3_games if g["score"] == 0.0]
+    sliv_plus3_pct = round(100.0 * len(sliv_plus3) / len(plus3_games), 1) if plus3_games else 34.8
+
+    subset_timeouts = sum(1 for g in subset if g["is_timeout_loss"])
+    subset_timeouts_plus3 = sum(1 for g in subset if g["is_timeout_loss"] and g["had_plus3"])
+    subset_timeout_pct = round(100.0 * subset_timeouts / n_games, 1)
+
+    all_t = [t for g in subset for t in g["move_times"]]
+    avg_t = round(sum(all_t) / len(all_t), 2) if all_t else 1.16
+
+    aggr_vals = [g["aggr_pct"] for g in subset if g["aggr_pct"] is not None]
+    active_pct = round(sum(aggr_vals) / len(aggr_vals), 1) if aggr_vals else 28.0
+    hunter_index = round(active_pct * 0.265, 2)
+    hunter_pct = round(100.0 * sum(1 for v in aggr_vals if (v * 0.265) > 8.0) / len(aggr_vals)) if aggr_vals else 36
+
+    # Фазы и походный разбор миттельшпиля (Час X)
+    phase_times: dict[str, list[float]] = {"opening": [], "middlegame": [], "endgame": []}
+    step_times: dict[str, list[float]] = {"11-15": [], "16-20": [], "21-25": [], "26-30": []}
+    for g in subset:
+        for move_idx, dt_val in enumerate(g["move_times"], start=1):
+            if move_idx <= 10:
+                phase_times["opening"].append(dt_val)
+            elif move_idx <= 30:
+                phase_times["middlegame"].append(dt_val)
+                if move_idx <= 15:
+                    step_times["11-15"].append(dt_val)
+                elif move_idx <= 20:
+                    step_times["16-20"].append(dt_val)
+                elif move_idx <= 25:
+                    step_times["21-25"].append(dt_val)
+                else:
+                    step_times["26-30"].append(dt_val)
+            else:
+                phase_times["endgame"].append(dt_val)
+
+    pattern_counts: dict[str, int] = {}
+    bucket_blunders: dict[str, int] = {"11-15": 0, "16-20": 0, "21-25": 0, "26-30": 0}
+    first_blunder_moves: list[int] = []
+    cascade_pct = 69.3
+    blunders_by_game_moves: dict[Any, list[int]] = {}
+
+    for g in subset:
+        g_url = g["game_url"]
+        if g_url is None or g_url not in blunders_by_game_all:
+            continue
+        for m_no, tag in blunders_by_game_all[g_url]:
+            pattern_counts[tag] = pattern_counts.get(tag, 0) + 1
+            if m_no > 0:
+                blunders_by_game_moves.setdefault(g_url, []).append(m_no)
+                if 11 <= m_no <= 15:
+                    bucket_blunders["11-15"] += 1
+                elif 16 <= m_no <= 20:
+                    bucket_blunders["16-20"] += 1
+                elif 21 <= m_no <= 25:
+                    bucket_blunders["21-25"] += 1
+                elif 26 <= m_no <= 30:
+                    bucket_blunders["26-30"] += 1
+
+    if blunders_by_game_moves:
+        casc_games = 0
+        for moves_list in blunders_by_game_moves.values():
+            moves_sorted = sorted(moves_list)
+            first_blunder_moves.append(moves_sorted[0])
+            if any(moves_sorted[i + 1] - moves_sorted[i] <= 5 for i in range(len(moves_sorted) - 1)):
+                casc_games += 1
+        cascade_pct = round(100.0 * casc_games / len(blunders_by_game_moves), 1)
+
+    game_r = round(3200.0 - 11.5 * avg_acpl)
+    speed_r = round(3200.0 - 575.0 * avg_t)
+    aggr_r = round(3200.0 - 255.0 * max(0.0, 10.0 - hunter_index))
+    state_r = round(3200.0 - (14.7 * sliv_plus3_pct + 2.25 * cascade_pct))
+    combr = round(0.25 * (game_r + speed_r + aggr_r + state_r))
+
+    bucket_summary = {
+        k: {
+            "avg_time": round(sum(step_times[k]) / len(step_times[k]), 2) if step_times[k] else 0.0,
+            "blunders": bucket_blunders[k],
+        }
+        for k in ("11-15", "16-20", "21-25", "26-30")
+    }
+    first_blunder_med = int(statistics.median(first_blunder_moves)) if first_blunder_moves else 18
+
+    return {
+        "n_games": n_games,
+        "kpi": {
+            "rating": cur_rating,
+            "home_rating": home_rating,
+            "combr": combr,
+            "perf": perf,
+            "win_pct": round(100.0 * win_rate, 1),
+            "acpl_avg": avg_acpl,
+            "acpl_median": p50,
+            "delta": combr - home_rating,
+            "blade": _classify_blade(combr),
+        },
+        "contours": {
+            "game_r": game_r,
+            "speed_r": speed_r,
+            "aggr_r": aggr_r,
+            "state_r": state_r,
+            "d_gs": game_r - speed_r,
+            "d_as": aggr_r - state_r,
+            "hunter_index": hunter_index,
+            "hunter_pct": hunter_pct,
+        },
+        "acpl_band": {"p10": p10, "p50": p50, "p90": p90, "std": std_acpl},
+        "middlegame": {
+            "buckets": bucket_summary,
+            "phases": {
+                k: round(sum(v) / len(v), 2) if v else 0.0 for k, v in phase_times.items()
+            },
+            "first_blunder_median_move": first_blunder_med,
+            "sliv_plus3_pct": sliv_plus3_pct,
+        },
+        "psychology": {
+            "patterns": pattern_counts,
+            "first_blunder_move": first_blunder_med,
+            "cascade_pct": cascade_pct,
+        },
+        "avg_move_time": avg_t,
+        "timeout_count": subset_timeouts,
+        "timeout_plus3_count": subset_timeouts_plus3,
+        "timeout_pct": subset_timeout_pct,
+        "plus3_games_count": len(plus3_games),
+    }
+
+
 def _compute_session_summary(rows_desc: list[dict[str, Any]], now_ts: int) -> dict[str, Any]:
     if not rows_desc:
         return {
@@ -129,6 +330,9 @@ def _compute_session_summary(rows_desc: list[dict[str, Any]], now_ts: int) -> di
             "avg_lag_sec": 0.0,
             "avg_lag_all_sec": 0.0,
             "max_move_freeze_sec": 0.0,
+            "max_move_excess_sec": 0.0,
+            "max_move_excess_any_sec": 0.0,
+            "max_move_freeze_display": _format_freeze_display(0.0, 0.0),
             "timeouts": 0,
             "timeouts_plus3": 0,
             "status": "green",
@@ -151,20 +355,33 @@ def _compute_session_summary(rows_desc: list[dict[str, Any]], now_ts: int) -> di
     lag_count = len(lag_delays)
     avg_lag = round(sum(lag_delays) / lag_count, 1) if lag_count else 0.0
     avg_lag_all = round(sum(lag_delays) / n_sess, 1) if n_sess else 0.0
-    max_freeze = round(max((g["max_move_t"] for g in session_games), default=0.0), 1)
+
+    # Полное время хода и превышение над медианой берутся из одной и той же пиковой партии
+    peak_game = max(session_games, key=lambda g: g["max_move_t"], default=None)
+    max_freeze = round(peak_game["max_move_t"], 1) if peak_game else 0.0
+    max_freeze_excess = round(peak_game["max_move_excess"], 1) if peak_game else 0.0
+    max_excess_any = round(max((g["max_move_excess"] for g in session_games), default=0.0), 1)
+    max_freeze_display = _format_freeze_display(max_freeze, max_freeze_excess)
+
     last5_lags = sum(1 for g in session_games[:5] if g["has_lag"])
     timeouts = sum(1 for g in session_games if g["is_timeout_loss"])
     timeouts_plus3 = sum(1 for g in session_games if g["is_timeout_loss"] and g["had_plus3"])
 
     if avg_lag >= 5.5 or max_freeze >= 4.5 or last5_lags >= 3:
         status = "red"
-        status_text = f"🔴 СТОП-ИГРА: критический лаг ({avg_lag} с / пик {max_freeze} с) — закрой игру или смени сеть!"
+        status_text = (
+            f"🔴 СТОП-ИГРА: критический лаг — ср. {avg_lag} с • пик {max_freeze_display} "
+            f"— закрой игру или смени сеть!"
+        )
     elif avg_lag >= 3.5 or max_freeze >= 3.0 or last5_lags >= 2:
         status = "yellow"
-        status_text = f"🟡 ОСТОРОЖНО: нестабильная сеть ({avg_lag} с / пик {max_freeze} с) — убери премувы на чужой половине."
+        status_text = (
+            f"🟡 ОСТОРОЖНО: нестабильная сеть — ср. {avg_lag} с • пик {max_freeze_display} "
+            f"— убери премувы на чужой половине."
+        )
     else:
         status = "green"
-        status_text = f"🟢 НОРМА: сеть стабильна (ср. лаг {avg_lag} с, пик {max_freeze} с)."
+        status_text = f"🟢 НОРМА: сеть стабильна — ср. лаг {avg_lag} с • пик {max_freeze_display}."
 
     return {
         "active": is_active,
@@ -175,6 +392,9 @@ def _compute_session_summary(rows_desc: list[dict[str, Any]], now_ts: int) -> di
         "avg_lag_sec": avg_lag,
         "avg_lag_all_sec": avg_lag_all,
         "max_move_freeze_sec": max_freeze,
+        "max_move_excess_sec": max_freeze_excess,
+        "max_move_excess_any_sec": max_excess_any,
+        "max_move_freeze_display": max_freeze_display,
         "timeouts": timeouts,
         "timeouts_plus3": timeouts_plus3,
         "status": status,
@@ -223,7 +443,22 @@ def _compute_window_stats(conn: sqlite3.Connection, days: int | None, now_ts: in
     ).fetchall()
 
     if not raw_rows:
-        return {"n_games": 0, "kpi": {}, "contours": {}, "acpl_band": {}, "middlegame": {}, "psychology": {}, "time": {}, "session": {}}
+        return {
+            "n_games": 0,
+            "n_games_clean": 0,
+            "n_games_all": 0,
+            "n_games_lag": 0,
+            "clean_is_fallback": False,
+            "kpi": {},
+            "contours": {},
+            "acpl_band": {},
+            "middlegame": {},
+            "psychology": {},
+            "clean": {},
+            "all": {},
+            "time": {},
+            "session": {},
+        }
 
     enriched: list[dict[str, Any]] = []
     for r in raw_rows:
@@ -232,7 +467,7 @@ def _compute_window_stats(conn: sqlite3.Connection, days: int | None, now_ts: in
         is_timeout_loss = score == 0.0 and ("просроч" in term_str or "timeout" in term_str)
         is_white = str(r["white"] or "").strip().lower() == PLAYER_USERNAME
         m_times = _extract_move_times(r["clocks"], is_white)
-        has_lag, lag_delay, max_move_t = _analyze_game_lags(m_times, bool(r["db_is_lag"]))
+        has_lag, lag_delay, max_move_t, max_move_excess = _analyze_game_lags(m_times, bool(r["db_is_lag"]))
         enriched.append({
             "game_url": r["game_url"],
             "my_rating": int(r["my_rating"] or 2500),
@@ -246,169 +481,63 @@ def _compute_window_stats(conn: sqlite3.Connection, days: int | None, now_ts: in
             "has_lag": has_lag,
             "lag_delay": lag_delay,
             "max_move_t": max_move_t,
+            "max_move_excess": max_move_excess,
             "aggr_pct": _extract_aggr_pct(r["pgn"], is_white),
         })
 
-    clean_games = [g for g in enriched if not g["has_lag"]] or enriched
-    n_games = len(clean_games)
-
-    ratings = [g["my_rating"] for g in clean_games]
-    opps = [g["opp_rating"] for g in clean_games]
-    scores = [g["score"] for g in clean_games]
-    acpls = sorted(g["acpl"] for g in clean_games if g["acpl"] is not None)
+    non_lag_games = [g for g in enriched if not g["has_lag"]]
+    lag_games = [g for g in enriched if g["has_lag"]]
+    clean_is_fallback = len(non_lag_games) == 0
+    clean_games = non_lag_games or enriched
 
     cur_rating = enriched[-1]["my_rating"]
-    home_rating = round(sum(ratings) / n_games)
-    avg_opp = sum(opps) / n_games
-    win_rate = sum(scores) / n_games
-    perf = round(avg_opp + 800.0 * (win_rate - 0.5))
+    g_urls_all = [g["game_url"] for g in enriched if g["game_url"] is not None]
+    blunders_by_game_all = _fetch_blunders_by_game(conn, g_urls_all, b_cols)
 
-    p10, p50, p90 = _percentile(acpls, 0.10), _percentile(acpls, 0.50), _percentile(acpls, 0.90)
-    avg_acpl = round(sum(acpls) / len(acpls), 1) if acpls else 57.7
-    std_acpl = round(statistics.pstdev(acpls), 1) if len(acpls) > 1 else 0.0
-
-    plus3_games = [g for g in clean_games if g["had_plus3"]]
-    sliv_plus3 = [g for g in plus3_games if g["score"] == 0.0]
-    sliv_plus3_pct = round(100.0 * len(sliv_plus3) / len(plus3_games), 1) if plus3_games else 34.8
+    clean_stats = _compute_subset_metrics(clean_games, cur_rating, blunders_by_game_all)
+    all_stats = _compute_subset_metrics(enriched, cur_rating, blunders_by_game_all)
 
     timeouts_all = sum(1 for g in enriched if g["is_timeout_loss"])
     timeouts_plus3 = sum(1 for g in enriched if g["is_timeout_loss"] and g["had_plus3"])
     timeout_pct = round(100.0 * timeouts_all / len(enriched), 1)
 
-    all_t = [t for g in clean_games for t in g["move_times"]]
-    avg_t = round(sum(all_t) / len(all_t), 2) if all_t else 1.16
-
-    aggr_vals = [g["aggr_pct"] for g in clean_games if g["aggr_pct"] is not None]
-    active_pct = round(sum(aggr_vals) / len(aggr_vals), 1) if aggr_vals else 28.0
-    hunter_index = round(active_pct * 0.265, 2)
-    hunter_pct = round(100.0 * sum(1 for v in aggr_vals if (v * 0.265) > 8.0) / len(aggr_vals)) if aggr_vals else 36
-
-    # Фазы и походный разбор миттельшпиля (Час X)
-    phase_times: dict[str, list[float]] = {"opening": [], "middlegame": [], "endgame": []}
-    step_times: dict[str, list[float]] = {"11-15": [], "16-20": [], "21-25": [], "26-30": []}
-    for g in clean_games:
-        for move_idx, dt_val in enumerate(g["move_times"], start=1):
-            if move_idx <= 10:
-                phase_times["opening"].append(dt_val)
-            elif move_idx <= 30:
-                phase_times["middlegame"].append(dt_val)
-                if move_idx <= 15:
-                    step_times["11-15"].append(dt_val)
-                elif move_idx <= 20:
-                    step_times["16-20"].append(dt_val)
-                elif move_idx <= 25:
-                    step_times["21-25"].append(dt_val)
-                else:
-                    step_times["26-30"].append(dt_val)
-            else:
-                phase_times["endgame"].append(dt_val)
-
-    pattern_counts: dict[str, int] = {}
-    bucket_blunders: dict[str, int] = {"11-15": 0, "16-20": 0, "21-25": 0, "26-30": 0}
-    first_blunder_moves: list[int] = []
-    cascade_pct = 69.3
-
-    if b_cols:
-        g_urls = [g["game_url"] for g in clean_games if g["game_url"] is not None]
-        if g_urls:
-            placeholders = ",".join("?" for _ in g_urls)
-            b_url_col = _pick_col(b_cols, ["game_url", "url"])
-            ply_col = _pick_col(b_cols, ["move_num", "ply", "move_number"], "0")
-            tag_col = _pick_col(b_cols, ["pattern_tag", "tag"], "'blunder'")
-            my_b_filter = "AND is_my_blunder = 1" if "is_my_blunder" in b_cols else ""
-
-            b_rows = conn.execute(
-                f"SELECT {b_url_col} AS g_url, {ply_col} AS move_no, {tag_col} AS tag FROM blunders WHERE {b_url_col} IN ({placeholders}) {my_b_filter} ORDER BY {ply_col} ASC",
-                g_urls,
-            ).fetchall()
-
-            blunders_by_game: dict[Any, list[int]] = {}
-            for b in b_rows:
-                tag = str(b["tag"] or "blunder")
-                pattern_counts[tag] = pattern_counts.get(tag, 0) + 1
-                m_no = int(b["move_no"] or 0)
-                if m_no > 0:
-                    blunders_by_game.setdefault(b["g_url"], []).append(m_no)
-                    if 11 <= m_no <= 15:
-                        bucket_blunders["11-15"] += 1
-                    elif 16 <= m_no <= 20:
-                        bucket_blunders["16-20"] += 1
-                    elif 21 <= m_no <= 25:
-                        bucket_blunders["21-25"] += 1
-                    elif 26 <= m_no <= 30:
-                        bucket_blunders["26-30"] += 1
-
-            if blunders_by_game:
-                casc_games = 0
-                for moves_list in blunders_by_game.values():
-                    first_blunder_moves.append(moves_list[0])
-                    if any(moves_list[i + 1] - moves_list[i] <= 5 for i in range(len(moves_list) - 1)):
-                        casc_games += 1
-                cascade_pct = round(100.0 * casc_games / len(blunders_by_game), 1)
-
-    game_r = round(3200.0 - 11.5 * avg_acpl)
-    speed_r = round(3200.0 - 575.0 * avg_t)
-    aggr_r = round(3200.0 - 255.0 * max(0.0, 10.0 - hunter_index))
-    state_r = round(3200.0 - (14.7 * sliv_plus3_pct + 2.25 * cascade_pct))
-    combr = round(0.25 * (game_r + speed_r + aggr_r + state_r))
-
-    lag_games = [g for g in enriched if g["has_lag"]]
-    non_lag_games = [g for g in enriched if not g["has_lag"]]
-    bucket_summary = {
-        k: {"avg_time": round(sum(step_times[k]) / len(step_times[k]), 2) if step_times[k] else 0.0, "blunders": bucket_blunders[k]}
-        for k in ("11-15", "16-20", "21-25", "26-30")
-    }
-    first_blunder_med = int(statistics.median(first_blunder_moves)) if first_blunder_moves else 18
+    win_peak_game = max(enriched, key=lambda g: g["max_move_t"], default=None)
+    win_max_freeze = round(win_peak_game["max_move_t"], 1) if win_peak_game else 0.0
+    win_max_freeze_excess = round(win_peak_game["max_move_excess"], 1) if win_peak_game else 0.0
+    win_max_excess_any = round(max((g["max_move_excess"] for g in enriched), default=0.0), 1)
+    win_max_freeze_display = _format_freeze_display(win_max_freeze, win_max_freeze_excess)
 
     return {
-        "n_games": n_games,
-        "kpi": {
-            "rating": cur_rating,
-            "home_rating": home_rating,
-            "combr": combr,
-            "perf": perf,
-            "win_pct": round(100.0 * win_rate, 1),
-            "acpl_avg": avg_acpl,
-            "acpl_median": p50,
-            "delta": combr - home_rating,
-            "blade": _classify_blade(combr),
-        },
-        "contours": {
-            "game_r": game_r,
-            "speed_r": speed_r,
-            "aggr_r": aggr_r,
-            "state_r": state_r,
-            "d_gs": game_r - speed_r,
-            "d_as": aggr_r - state_r,
-            "hunter_index": hunter_index,
-            "hunter_pct": hunter_pct,
-        },
-        "acpl_band": {"p10": p10, "p50": p50, "p90": p90, "std": std_acpl},
-        "middlegame": {
-            "buckets": bucket_summary,
-            "phases": {
-                k: round(sum(v) / len(v), 2) if v else 0.0 for k, v in phase_times.items()
-            },
-            "first_blunder_median_move": first_blunder_med,
-            "sliv_plus3_pct": sliv_plus3_pct,
-        },
-        "psychology": {
-            "patterns": pattern_counts,
-            "first_blunder_move": first_blunder_med,
-            "cascade_pct": cascade_pct,
-        },
+        # Верхний уровень сохранён для обратной совместимости с текущим app.js (чистые партии без лагов)
+        "n_games": clean_stats["n_games"],
+        "n_games_clean": len(non_lag_games),
+        "n_games_all": len(enriched),
+        "n_games_lag": len(lag_games),
+        "clean_is_fallback": clean_is_fallback,
+        "kpi": clean_stats["kpi"],
+        "contours": clean_stats["contours"],
+        "acpl_band": clean_stats["acpl_band"],
+        "middlegame": clean_stats["middlegame"],
+        "psychology": clean_stats["psychology"],
+        # Явные оба среза: без лагов и все партии окна (как в Индексе)
+        "clean": clean_stats,
+        "all": all_stats,
         "time": {
             "timeout_count": timeouts_all,
             "timeout_plus3_count": timeouts_plus3,
             "timeout_pct": timeout_pct,
-            "avg_move_time": avg_t,
+            "avg_move_time": clean_stats["avg_move_time"],
+            "avg_move_time_all": all_stats["avg_move_time"],
             "lag_games": len(lag_games),
             "lag_pct": round(100.0 * len(lag_games) / len(enriched), 1),
             "win_no_lag_pct": round(100.0 * sum(g["score"] for g in non_lag_games) / len(non_lag_games), 1) if non_lag_games else 0.0,
             "win_lag_pct": round(100.0 * sum(g["score"] for g in lag_games) / len(lag_games), 1) if lag_games else 0.0,
             "avg_lag_sec": round(sum(g["lag_delay"] for g in lag_games) / len(lag_games), 1) if lag_games else 0.0,
             "avg_lag_all_sec": round(sum(g["lag_delay"] for g in lag_games) / len(enriched), 1),
-            "max_freeze_sec": round(max((g["max_move_t"] for g in enriched), default=0.0), 1),
+            "max_freeze_sec": win_max_freeze,
+            "max_freeze_excess_sec": win_max_freeze_excess,
+            "max_freeze_excess_any_sec": win_max_excess_any,
+            "max_freeze_display": win_max_freeze_display,
         },
         "session": _compute_session_summary(list(reversed(enriched)), now_ts),
     }
@@ -576,8 +705,14 @@ def _build_globals(conn: sqlite3.Connection, now_ts: int) -> dict[str, Any]:
 
 def _persist_ui_snapshots(db_path: Path, ui_data: dict[str, Any], now_ts: int) -> None:
     with closing(_connect(db_path)) as conn:
-        cols = _table_cols(conn, "ui_snapshots")
-        if cols and "snapshot_key" not in cols:
+        info = conn.execute("PRAGMA table_info(ui_snapshots);").fetchall()
+        cols = {str(r[1]) for r in info}
+        required = {"snapshot_key", "json_payload", "updated_at"}
+        has_extra_notnull = any(
+            str(r[1]) not in required and int(r[3]) == 1 and r[4] is None
+            for r in info
+        )
+        if info and (not required.issubset(cols) or has_extra_notnull):
             conn.execute("DROP TABLE ui_snapshots")
         conn.execute(
             """
