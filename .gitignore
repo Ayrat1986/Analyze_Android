@@ -1,0 +1,36 @@
+# File: .gitignore
+# Version: v1.0
+# Date: 2026-12-17
+
+# Локальные настройки Android SDK и IDE
+local.properties
+.idea/
+*.iml
+
+# Кэш и временные артефакты сборки Gradle / Android
+.gradle/
+build/
+app/build/
+captures/
+.externalNativeBuild/
+.cxx/
+
+# Кэш Python / Chaquopy
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+
+# Логи и системный мусор
+*.log
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Ключи подписи (если позже добавишь release-сборку)
+*.jks
+*.keystore
+
+# ВАЖНО:
+# НЕ игнорируем app/src/main/jniLibs/arm64-v8a/libstockfish.so
+# и gradle/wrapper/gradle-wrapper.jar — они нужны для сборки APK в CI.
