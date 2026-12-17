@@ -1,5 +1,5 @@
 # File: d:\Analyze_Android\app\src\main\python\android_backend.py
-# Version: v1.1
+# Version: v1.2
 # Date: 2026-12-17
 
 from contextlib import closing
@@ -49,6 +49,26 @@ def _get_build_ui_data() -> Any:
     return build_ui_data
 
 
+def _ensure_ui_snapshots_schema(db_path: Path) -> None:
+    """Сбрасывает ui_snapshots при несовпадении схемы (например, built_at NOT NULL из GitHub)."""
+    with closing(sqlite3.connect(str(db_path))) as conn:
+        info = conn.execute("PRAGMA table_info(ui_snapshots)").fetchall()
+        if not info:
+            return
+        cols = {str(r[1]) for r in info}
+        required = {"snapshot_key", "json_payload", "updated_at"}
+        has_extra_notnull = any(
+            str(r[1]) not in required and int(r[3]) == 1 and r[4] is None
+            for r in info
+        )
+        if not required.issubset(cols) or has_extra_notnull:
+            _log_sync(
+                f"ui_snapshots schema mismatch ({sorted(cols)}), dropping table for clean rebuild"
+            )
+            conn.execute("DROP TABLE IF EXISTS ui_snapshots")
+            conn.commit()
+
+
 def init_backend(files_dir: str, stockfish_so_path: str) -> None:
     global _API_INSTANCE, _BASE_PATH
     base = Path(files_dir)
@@ -68,7 +88,7 @@ def init_backend(files_dir: str, stockfish_so_path: str) -> None:
 
     db_size = desktop_app.DB_PATH.stat().st_size if desktop_app.DB_PATH.exists() else -1
     _log_sync(
-        f"init_backend: v1.1 base={base} db_size={db_size} sf_exists={sf_file.exists()}"
+        f"init_backend: v1.2 base={base} db_size={db_size} sf_exists={sf_file.exists()}"
     )
 
 
@@ -230,6 +250,7 @@ def rebuild_snapshots() -> dict[str, Any]:
     try:
         t0 = time.monotonic()
         _log_sync("rebuild_snapshots: start")
+        _ensure_ui_snapshots_schema(db_path)
         build_ui_data = _get_build_ui_data()
         build_ui_data.build_and_export(db_path)
         dt = time.monotonic() - t0
@@ -330,9 +351,10 @@ def _sync_db_from_github() -> tuple[bool, str]:
     except Exception as exc:
         _log_sync(f"restore local tables warning: {exc}\n{traceback.format_exc()}")
 
-    # 5. Локально пересчитываем ui_snapshots и колоду задач v30.1
+    # 5. Выравниваем схему ui_snapshots и локально пересчитываем витрины/колоду v30.1
     try:
         t_ui = time.monotonic()
+        _ensure_ui_snapshots_schema(db_path)
         build_ui_data = _get_build_ui_data()
         build_ui_data.build_and_export(db_path)
         dt_ui = time.monotonic() - t_ui
