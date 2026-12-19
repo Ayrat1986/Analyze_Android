@@ -1,21 +1,20 @@
 # File: app/src/main/python/app.py
-# Version: v30.2
-# Date: 2026-12-16
+# Version: v30.5
+# Date: 2026-12-19
 
 import atexit
 import datetime as dt
 import hashlib
 import json
 import math
+import os
 import re
-import shutil
 import sqlite3
-import subprocess
 import sys
 import time
 from contextlib import closing
 from pathlib import Path
-from threading import Lock, Thread
+from threading import Lock
 from typing import Any
 
 from sparring_engine import PersistentStockfish, SparringManager
@@ -47,7 +46,8 @@ BUNDLE_DIR = get_bundle_dir()
 DB_PATH = BASE_DIR / "data" / "chess.db"
 CONFIG_PATH = BASE_DIR / "data" / "config.json"
 UI_PATH = BUNDLE_DIR / "ui" / "index.html"
-MY_USERNAME = "ayrat_1986"
+DEFAULT_USERNAME = "ayrat_1986"
+_SQLITE_IN_CHUNK = 900
 
 WINDOW_DAYS_MAP: dict[str, int | None] = {
     "1d": 1,
@@ -82,65 +82,116 @@ def _format_reason_label(raw_reason: str) -> str:
     return raw_reason
 
 
+def _normalize_mode(mode: str | None) -> str:
+    val = str(mode or "B").strip().upper()
+    return "A" if val.startswith("A") else "B"
+
+
 class DesktopAPI:
     def __init__(self) -> None:
         self._pipeline_lock = Lock()
         self._pipeline_running = False
+        self._db_init_lock = Lock()
+        self._wal_db_id: tuple[str, int] | None = None
+        self._tp_db_id: tuple[str, int] | None = None
         self._engine = PersistentStockfish(lambda: BASE_DIR)
         self._sparring = SparringManager(self._engine, lambda: DB_PATH)
         atexit.register(self._engine.close)
 
-    def _connect(self) -> sqlite3.Connection:
+    def _get_my_username(self) -> str:
+        env_name = os.environ.get("CHESS_ANALYTICS_USERNAME", "").strip()
+        if env_name:
+            return env_name
+        try:
+            if CONFIG_PATH.is_file():
+                data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    for key in ("username", "player_username", "lichess_username", "chess_username"):
+                        val = str(data.get(key) or "").strip()
+                        if val:
+                            return val
+        except Exception:
+            pass
+        return DEFAULT_USERNAME
+
+    def get_app_config(self) -> dict[str, Any]:
+        return {"username": self._get_my_username()}
+
+    def _db_identity(self) -> tuple[str, int]:
+        st = DB_PATH.stat()
+        return (str(DB_PATH), int(getattr(st, "st_ino", 0)))
+
+    def _connect(self, init_wal: bool = False) -> sqlite3.Connection:
         if not DB_PATH.exists():
             raise FileNotFoundError(f"База не найдена: {DB_PATH}")
         conn = sqlite3.connect(str(DB_PATH), timeout=15.0)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA busy_timeout=15000;")
+        db_id = self._db_identity()
+        if init_wal or self._wal_db_id != db_id:
+            with self._db_init_lock:
+                if init_wal or self._wal_db_id != db_id:
+                    conn.execute("PRAGMA journal_mode=WAL;")
+                    self._wal_db_id = db_id
         return conn
 
     def _table_cols(self, conn: sqlite3.Connection, table: str) -> list[str]:
         return [r[1] for r in conn.execute(f"PRAGMA table_info({table});").fetchall()]
 
+    def _table_exists(self, conn: sqlite3.Connection, table: str) -> bool:
+        row = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1",
+            (table,),
+        ).fetchone()
+        return bool(row)
+
     def _ensure_trainer_progress_table(self, conn: sqlite3.Connection) -> set[str]:
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS trainer_progress (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                task_hash TEXT,
-                task_type TEXT DEFAULT 'blunder_deck',
-                fen TEXT NOT NULL,
-                status TEXT NOT NULL,
-                mode TEXT DEFAULT 'B',
-                user_uci TEXT,
-                elapsed_ms INTEGER,
-                attempts INTEGER DEFAULT 1,
-                last_seen INTEGER,
-                next_review INTEGER,
-                created_at INTEGER
+        db_id = self._db_identity()
+        if self._tp_db_id == db_id and self._table_exists(conn, "trainer_progress"):
+            return set(self._table_cols(conn, "trainer_progress"))
+
+        with self._db_init_lock:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS trainer_progress (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    task_hash TEXT,
+                    task_type TEXT DEFAULT 'blunder_deck',
+                    fen TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    mode TEXT DEFAULT 'B',
+                    user_uci TEXT,
+                    elapsed_ms INTEGER,
+                    attempts INTEGER DEFAULT 1,
+                    last_seen INTEGER,
+                    next_review INTEGER,
+                    created_at INTEGER
+                )
+                """
             )
-            """
-        )
-        existing = {r[1] for r in conn.execute("PRAGMA table_info(trainer_progress);").fetchall()}
-        needed_cols = {
-            "task_hash": "TEXT",
-            "task_type": "TEXT DEFAULT 'blunder_deck'",
-            "fen": "TEXT",
-            "status": "TEXT",
-            "mode": "TEXT DEFAULT 'B'",
-            "user_uci": "TEXT",
-            "elapsed_ms": "INTEGER",
-            "attempts": "INTEGER DEFAULT 1",
-            "last_seen": "INTEGER",
-            "next_review": "INTEGER",
-            "created_at": "INTEGER",
-        }
-        for col, col_def in needed_cols.items():
-            if col not in existing:
-                conn.execute(f"ALTER TABLE trainer_progress ADD COLUMN {col} {col_def}")
-                existing.add(col)
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_tp_fen ON trainer_progress(fen)")
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_tp_hash ON trainer_progress(task_hash)")
-        return existing
+            existing = {r[1] for r in conn.execute("PRAGMA table_info(trainer_progress);").fetchall()}
+            needed_cols = {
+                "task_hash": "TEXT",
+                "task_type": "TEXT DEFAULT 'blunder_deck'",
+                "fen": "TEXT",
+                "status": "TEXT",
+                "mode": "TEXT DEFAULT 'B'",
+                "user_uci": "TEXT",
+                "elapsed_ms": "INTEGER",
+                "attempts": "INTEGER DEFAULT 1",
+                "last_seen": "INTEGER",
+                "next_review": "INTEGER",
+                "created_at": "INTEGER",
+            }
+            for col, col_def in needed_cols.items():
+                if col not in existing:
+                    conn.execute(f"ALTER TABLE trainer_progress ADD COLUMN {col} {col_def}")
+                    existing.add(col)
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_tp_fen ON trainer_progress(fen)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_tp_hash ON trainer_progress(task_hash)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_tp_fen_mode ON trainer_progress(fen, mode)")
+            self._tp_db_id = db_id
+            return existing
 
     def _find_col(
         self,
@@ -204,7 +255,37 @@ class DesktopAPI:
             "pgn": self._find_col(cols, ["pgn"]),
             "clocks": self._find_col(cols, ["clocks"]),
             "eval_history": self._find_col(cols, ["eval_history"]),
+            "is_cheater": self._find_col(cols, ["is_cheater"]),
         }
+
+    def _games_select_clause(self, g_cols: dict[str, str | None], include_full: bool = False) -> str:
+        exclude_light = {"pgn", "clocks", "eval_history"}
+        chosen: list[str] = []
+        seen: set[str] = set()
+        for key, col in g_cols.items():
+            if not col or col in seen:
+                continue
+            if not include_full and key in exclude_light:
+                continue
+            seen.add(col)
+            chosen.append(col)
+        return ", ".join(chosen) if chosen else "*"
+
+    def _detect_numeric_ts_scale(self, conn: sqlite3.Connection, ts_col: str | None) -> int | None:
+        """Возвращает 1 (секунды), 1000 (миллисекунды) или None (если текст/смешанный формат)."""
+        if not ts_col:
+            return None
+        row = conn.execute(
+            f"SELECT typeof({ts_col}) AS t, MAX({ts_col}) AS mx FROM games WHERE {ts_col} IS NOT NULL"
+        ).fetchone()
+        if not row or row["t"] not in ("integer", "real") or row["mx"] is None:
+            return None
+        non_num = conn.execute(
+            f"SELECT 1 FROM games WHERE {ts_col} IS NOT NULL AND typeof({ts_col}) NOT IN ('integer', 'real') LIMIT 1"
+        ).fetchone()
+        if non_num:
+            return None
+        return 1000 if float(row["mx"]) > 10_000_000_000 else 1
 
     def _parse_ts(self, raw_ts: Any) -> int | None:
         if raw_ts is None:
@@ -295,6 +376,7 @@ class DesktopAPI:
         side = parts[1] if len(parts) >= 2 else "w"
         return {
             "fen": fen,
+            "fen_key": self._fen_board_key(fen),
             "side": side,
             "played_uci": played_uci,
             "best_uci": best_uci,
@@ -307,8 +389,13 @@ class DesktopAPI:
         }
 
     def _normalize_game_row(
-        self, row: dict[str, Any], g_cols: dict[str, str | None], include_full: bool = False
+        self,
+        row: dict[str, Any],
+        g_cols: dict[str, str | None],
+        include_full: bool = False,
+        my_username_low: str | None = None,
     ) -> dict[str, Any]:
+        me = my_username_low if my_username_low is not None else self._get_my_username().strip().lower()
         opp = str(row.get(g_cols["opponent"]) or "").strip() if g_cols["opponent"] else ""
         opp_rating = row.get(g_cols["opp_rating"]) if g_cols["opp_rating"] else None
         my_rating = row.get(g_cols["my_rating"]) if g_cols["my_rating"] else None
@@ -317,7 +404,7 @@ class DesktopAPI:
         w_name = str(row.get(g_cols["white"]) or "").strip() if g_cols["white"] else ""
         b_name = str(row.get(g_cols["black"]) or "").strip() if g_cols["black"] else ""
         if w_name or b_name:
-            if w_name.lower() == MY_USERNAME:
+            if w_name.lower() == me:
                 opp = opp or b_name
                 my_color = my_color or "white"
                 if opp_rating is None and g_cols["black_rating"]:
@@ -378,21 +465,56 @@ class DesktopAPI:
             res["eval_history"] = row.get(g_cols["eval_history"]) if g_cols["eval_history"] else "[]"
         return res
 
-    def _load_progress_map(self, conn: sqlite3.Connection) -> dict[str, dict[str, Any]]:
-        self._ensure_trainer_progress_table(conn)
+    def _load_progress_maps(self, conn: sqlite3.Connection) -> dict[str, dict[str, dict[str, Any]]]:
+        """Читает прогресс раздельно по режимам A и B без DDL на горячем пути чтения."""
+        prog: dict[str, dict[str, dict[str, Any]]] = {"A": {}, "B": {}}
+        if not self._table_exists(conn, "trainer_progress"):
+            return prog
+        cols = set(self._table_cols(conn, "trainer_progress"))
+        if not {"fen", "status"}.issubset(cols):
+            return prog
+        mode_expr = "COALESCE(mode, 'B')" if "mode" in cols else "'B'"
+        attempts_expr = "COALESCE(attempts, 1)" if "attempts" in cols else "1"
+        order_expr = (
+            "COALESCE(last_seen, created_at, 0) ASC, id ASC"
+            if {"last_seen", "created_at", "id"}.issubset(cols)
+            else "rowid ASC"
+        )
         rows = conn.execute(
-            "SELECT fen, status, attempts FROM trainer_progress ORDER BY COALESCE(last_seen, created_at, 0) ASC, id ASC"
+            f"SELECT fen, {mode_expr} AS mode, status, {attempts_expr} AS attempts "
+            f"FROM trainer_progress ORDER BY {order_expr}"
         ).fetchall()
-        prog: dict[str, dict[str, Any]] = {}
         for r in rows:
             fen = str(r["fen"] or "").strip()
-            if fen:
-                item = {"status": r["status"], "attempts": r["attempts"] or 1}
-                prog[fen] = item
-                prog[self._fen_board_key(fen)] = item
+            if not fen:
+                continue
+            m = _normalize_mode(r["mode"])
+            item = {"status": r["status"], "attempts": r["attempts"] or 1}
+            prog[m][fen] = item
+            prog[m][self._fen_board_key(fen)] = item
         return prog
 
-    # --- ЧТЕНИЕ ВИТРИН (СОВМЕСТИМО С export_ui И build_ui_data v30.1) ---
+    def _apply_task_progress(
+        self,
+        item: dict[str, Any],
+        prog_maps: dict[str, dict[str, dict[str, Any]]],
+        active_mode: str,
+    ) -> dict[str, Any]:
+        fen = str(item.get("fen") or "").strip()
+        f_key = self._fen_board_key(fen)
+        saved_a = prog_maps["A"].get(fen) or prog_maps["A"].get(f_key)
+        saved_b = prog_maps["B"].get(fen) or prog_maps["B"].get(f_key)
+        item["fen_key"] = f_key
+        item["status_a"] = saved_a["status"] if saved_a else "pending"
+        item["attempts_a"] = saved_a["attempts"] if saved_a else 0
+        item["status_b"] = saved_b["status"] if saved_b else "pending"
+        item["attempts_b"] = saved_b["attempts"] if saved_b else 0
+        saved_cur = saved_a if active_mode == "A" else saved_b
+        item["status"] = saved_cur["status"] if saved_cur else "pending"
+        item["attempts"] = saved_cur["attempts"] if saved_cur else 0
+        return item
+
+    # --- ЧТЕНИЕ ВИТРИН (СОВМЕСТИМО С export_ui И build_ui_data v30.5) ---
 
     def _read_snapshot_row(self, conn: sqlite3.Connection, key_primary: str, key_alt: str) -> dict[str, Any]:
         cols = set(self._table_cols(conn, "ui_snapshots"))
@@ -440,27 +562,42 @@ class DesktopAPI:
             gl = self._read_snapshot_row(conn, "global:all", "globals")
             return gl.get(key, {}) if isinstance(gl, dict) else {}
 
-    # --- СОПЕРНИКИ ПО ОКНАМ ---
+    # --- СОПЕРНИКИ ПО ОКНАМ (ПРОЕКЦИЯ КОЛОНОК, SQL-ФИЛЬТР ДАТ И ЧИТЕРОВ) ---
 
     def get_opponents_by_window(self, window_key: str = "90d") -> dict[str, Any]:
         thresholds = {"1d": (2, 45.0), "2d": (2, 45.0), "7d": (2, 40.0), "30d": (3, 35.0), "90d": (4, 35.0), "365d": (5, 30.0)}
         min_games, max_pct = thresholds.get(window_key, (3, 35.0))
         days = WINDOW_DAYS_MAP.get(window_key)
         cutoff = (int(time.time()) - days * 86400) if days is not None else None
+        me_low = self._get_my_username().strip().lower()
 
         with closing(self._connect()) as conn:
             g_cols = self._resolve_game_cols(self._table_cols(conn, "games"))
-            rows = [dict(r) for r in conn.execute("SELECT * FROM games").fetchall()]
+            select_sql = self._games_select_clause(g_cols, include_full=False)
+            where_parts: list[str] = []
+            params: list[Any] = []
+            if g_cols["is_cheater"]:
+                where_parts.append(f"COALESCE({g_cols['is_cheater']}, 0) = 0")
+            if cutoff is not None and g_cols["ts"]:
+                scale = self._detect_numeric_ts_scale(conn, g_cols["ts"])
+                if scale is not None:
+                    where_parts.append(f"{g_cols['ts']} >= ?")
+                    params.append(cutoff * scale)
+            where_sql = f"WHERE {' AND '.join(where_parts)}" if where_parts else ""
+            rows = conn.execute(f"SELECT {select_sql} FROM games {where_sql}", params).fetchall()
 
         stats: dict[str, dict[str, Any]] = {}
         for r in rows:
-            ng = self._normalize_game_row(r, g_cols)
+            ng = self._normalize_game_row(dict(r), g_cols, include_full=False, my_username_low=me_low)
             if cutoff is not None and (ng["ts"] is None or ng["ts"] < cutoff):
                 continue
             opp = ng["opponent"]
             if not opp or opp == "Соперник" or ng["score_num"] is None:
                 continue
-            st = stats.setdefault(opp, {"opponent": opp, "games": 0, "wins": 0, "draws": 0, "losses": 0, "pts": 0.0, "acpls": []})
+            st = stats.setdefault(
+                opp,
+                {"opponent": opp, "games": 0, "wins": 0, "draws": 0, "losses": 0, "pts": 0.0, "acpls": []},
+            )
             st["games"] += 1
             st["pts"] += ng["score_num"]
             if ng["score_num"] == 1.0:
@@ -469,7 +606,7 @@ class DesktopAPI:
                 st["draws"] += 1
             else:
                 st["losses"] += 1
-            if ng["acpl_num"] is not None:
+            if ng["acpl_num"] is not None and ng["acpl_num"] > 0:
                 st["acpls"].append(ng["acpl_num"])
 
         items = []
@@ -478,7 +615,11 @@ class DesktopAPI:
                 pct = round(100.0 * st["pts"] / st["games"], 1)
                 if pct <= max_pct:
                     avg_acpl = round(sum(st["acpls"]) / len(st["acpls"]), 1) if st["acpls"] else "—"
-                    items.append({**{k: v for k, v in st.items() if k not in ("pts", "acpls")}, "score_pct": pct, "avg_acpl": avg_acpl})
+                    items.append({
+                        **{k: v for k, v in st.items() if k not in ("pts", "acpls")},
+                        "score_pct": pct,
+                        "avg_acpl": avg_acpl,
+                    })
         items.sort(key=lambda x: (x["score_pct"], -x["games"]))
         return {"min_games": min_games, "max_pct": max_pct, "items": items[:50]}
 
@@ -486,24 +627,62 @@ class DesktopAPI:
         days = WINDOW_DAYS_MAP.get(window_key)
         cutoff = (int(time.time()) - days * 86400) if days is not None else None
         target_opp = opponent.strip().lower()
+        me_low = self._get_my_username().strip().lower()
 
         with closing(self._connect()) as conn:
             g_cols = self._resolve_game_cols(self._table_cols(conn, "games"))
             b_table_cols = self._table_cols(conn, "blunders")
             b_cols = self._resolve_blunder_cols(b_table_cols)
-            rows = [dict(r) for r in conn.execute("SELECT * FROM games").fetchall()]
+            select_sql = self._games_select_clause(g_cols, include_full=False)
+
+            where_parts: list[str] = []
+            params: list[Any] = []
+            if g_cols["is_cheater"]:
+                where_parts.append(f"COALESCE({g_cols['is_cheater']}, 0) = 0")
+            if cutoff is not None and g_cols["ts"]:
+                scale = self._detect_numeric_ts_scale(conn, g_cols["ts"])
+                if scale is not None:
+                    where_parts.append(f"{g_cols['ts']} >= ?")
+                    params.append(cutoff * scale)
+
+            opp_clauses: list[str] = []
+            opp_params: list[Any] = []
+            if g_cols["opponent"]:
+                opp_clauses.append(f"LOWER(COALESCE({g_cols['opponent']}, '')) = ?")
+                opp_params.append(target_opp)
+            if g_cols["white"]:
+                opp_clauses.append(f"LOWER(COALESCE({g_cols['white']}, '')) = ?")
+                opp_params.append(target_opp)
+            if g_cols["black"]:
+                opp_clauses.append(f"LOWER(COALESCE({g_cols['black']}, '')) = ?")
+                opp_params.append(target_opp)
+            if opp_clauses:
+                where_parts.append(f"({' OR '.join(opp_clauses)})")
+                params.extend(opp_params)
+
+            where_sql = f"WHERE {' AND '.join(where_parts)}" if where_parts else ""
+            rows = conn.execute(f"SELECT {select_sql} FROM games {where_sql}", params).fetchall()
+
             matched = [
                 ng for r in rows
-                if (ng := self._normalize_game_row(r, g_cols))["opponent"].strip().lower() == target_opp
+                if (ng := self._normalize_game_row(dict(r), g_cols, include_full=False, my_username_low=me_low))["opponent"].strip().lower() == target_opp
                 and (cutoff is None or (ng["ts"] is not None and ng["ts"] >= cutoff))
             ]
             matched.sort(key=lambda g: g["ts"] or 0, reverse=True)
-            if b_table_cols and b_cols["url"]:
+
+            if b_table_cols and b_cols["url"] and matched:
                 my_b = "AND is_my_blunder = 1" if "is_my_blunder" in b_table_cols else ""
-                b_counts = {
-                    r["u"]: r["c"]
-                    for r in conn.execute(f"SELECT {b_cols['url']} AS u, COUNT(*) AS c FROM blunders WHERE 1=1 {my_b} GROUP BY {b_cols['url']}").fetchall()
-                }
+                urls = list(dict.fromkeys(g["url"] for g in matched if g["url"]))
+                b_counts: dict[Any, int] = {}
+                for i in range(0, len(urls), _SQLITE_IN_CHUNK):
+                    chunk = urls[i : i + _SQLITE_IN_CHUNK]
+                    placeholders = ",".join("?" for _ in chunk)
+                    for br in conn.execute(
+                        f"SELECT {b_cols['url']} AS u, COUNT(*) AS c FROM blunders "
+                        f"WHERE {b_cols['url']} IN ({placeholders}) {my_b} GROUP BY {b_cols['url']}",
+                        chunk,
+                    ).fetchall():
+                        b_counts[br["u"]] = int(br["c"] or 0)
                 for g in matched:
                     g["blunders_count"] = b_counts.get(g["url"], 0)
 
@@ -521,7 +700,7 @@ class DesktopAPI:
             "games": matched,
         }
 
-    # --- ТРЕНАЖЁР ЗАДАЧ (MultiPV=3 И НОВАЯ КОЛОДА) ---
+    # --- ТРЕНАЖЁР ЗАДАЧ (РАЗДЕЛЬНЫЙ ПРОГРЕСС A/B, БЕЗ ПРЕЖДЕВРЕМЕННОГО LIMIT) ---
 
     def get_positions_by_filter(
         self,
@@ -531,14 +710,19 @@ class DesktopAPI:
         limit: int = 20,
         exclude_solved: bool = False,
         randomize: bool = False,
+        mode: str = "B",
     ) -> list[dict[str, Any]]:
+        active_mode = _normalize_mode(mode)
+        target_limit = max(1, int(limit))
+        excluded_statuses = ("understood", "archived") if active_mode == "A" else ("solved", "archived")
+
         with closing(self._connect()) as conn:
             b_table_cols = self._table_cols(conn, "blunders")
             g_table_cols = self._table_cols(conn, "games")
             if not b_table_cols:
                 return []
 
-            prog_map = self._load_progress_map(conn)
+            prog_maps = self._load_progress_maps(conn)
             b_cols = self._resolve_blunder_cols(b_table_cols)
             g_cols = self._resolve_game_cols(g_table_cols)
 
@@ -553,50 +737,62 @@ class DesktopAPI:
                 params.append(pattern)
 
             join_sql = ""
-            if (eco or (side and side != "all")) and b_cols["url"] and g_cols["url"]:
+            need_games_join = bool(b_cols["url"] and g_cols["url"] and (eco or g_cols["is_cheater"]))
+            if need_games_join:
                 join_sql = f"LEFT JOIN games g ON b.{b_cols['url']} = g.{g_cols['url']}"
+                if g_cols["is_cheater"]:
+                    where_parts.append(f"COALESCE(g.{g_cols['is_cheater']}, 0) = 0")
                 if eco and g_cols["eco"]:
                     where_parts.append(f"g.{g_cols['eco']} = ?")
                     params.append(eco)
 
-            order_col = "RANDOM()" if randomize else (f"b.{b_cols['cp_loss']} DESC" if b_cols["cp_loss"] else "b.rowid DESC")
+            order_col = (
+                "RANDOM()"
+                if randomize
+                else (f"b.{b_cols['cp_loss']} DESC" if b_cols["cp_loss"] else "b.rowid DESC")
+            )
             where_sql = f"WHERE {' AND '.join(where_parts)}" if where_parts else ""
-            rows = conn.execute(
-                f"SELECT b.* FROM blunders b {join_sql} {where_sql} ORDER BY {order_col} LIMIT ?",
-                (*params, int(limit) * 6),
-            ).fetchall()
+            # Итерируем курсор до набора нужного числа валидных нерешённых позиций
+            cur = conn.execute(
+                f"SELECT b.* FROM blunders b {join_sql} {where_sql} ORDER BY {order_col}",
+                params,
+            )
 
-        result: list[dict[str, Any]] = []
-        used_games: set[Any] = set()
-        for r in rows:
-            norm = self._normalize_blunder_row(dict(r), b_cols)
-            if not norm["fen"] or not norm["played_uci"] or not norm["best_uci"] or norm["played_uci"] == norm["best_uci"]:
-                continue
-            if side and side != "all" and norm["side"] != side.lower()[0]:
-                continue
-            saved = prog_map.get(norm["fen"]) or prog_map.get(self._fen_board_key(norm["fen"]))
-            status = saved["status"] if saved else "pending"
-            if exclude_solved and status in ("solved", "understood", "archived"):
-                continue
-            if norm["game_url"] and norm["game_url"] in used_games:
-                continue
-            if norm["game_url"]:
-                used_games.add(norm["game_url"])
-            norm["slot_index"] = len(result) + 1
-            norm["status"] = status
-            norm["attempts"] = saved["attempts"] if saved else 0
-            result.append(norm)
-            if len(result) >= int(limit):
-                break
+            result: list[dict[str, Any]] = []
+            used_games: set[Any] = set()
+            used_fens: set[str] = set()
+            side_char = side.lower()[0] if (side and side != "all") else None
+
+            for r in cur:
+                norm = self._normalize_blunder_row(dict(r), b_cols)
+                if not norm["fen"] or not norm["played_uci"] or not norm["best_uci"] or norm["played_uci"] == norm["best_uci"]:
+                    continue
+                if side_char and norm["side"] != side_char:
+                    continue
+                self._apply_task_progress(norm, prog_maps, active_mode)
+                if exclude_solved and norm["status"] in excluded_statuses:
+                    continue
+                if norm["fen_key"] in used_fens:
+                    continue
+                if norm["game_url"] and norm["game_url"] in used_games:
+                    continue
+                used_fens.add(norm["fen_key"])
+                if norm["game_url"]:
+                    used_games.add(norm["game_url"])
+                norm["slot_index"] = len(result) + 1
+                result.append(norm)
+                if len(result) >= target_limit:
+                    break
         return result
 
-    def get_trainer_deck(self, force_fresh: bool = False) -> list[dict[str, Any]]:
+    def get_trainer_deck(self, force_fresh: bool = False, mode: str = "B") -> list[dict[str, Any]]:
+        active_mode = _normalize_mode(mode)
+        excluded_statuses = ("understood", "archived") if active_mode == "A" else ("solved", "archived")
         if force_fresh:
-            return self.get_positions_by_filter(limit=20, exclude_solved=True, randomize=True)
+            return self.get_positions_by_filter(limit=20, exclude_solved=True, randomize=True, mode=active_mode)
         with closing(self._connect()) as conn:
-            prog_map = self._load_progress_map(conn)
-            tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
-            if "ui_trainer_deck" in tables:
+            prog_maps = self._load_progress_maps(conn)
+            if self._table_exists(conn, "ui_trainer_deck"):
                 rows = conn.execute("SELECT * FROM ui_trainer_deck ORDER BY slot_index ASC").fetchall()
                 if rows:
                     deck = []
@@ -605,13 +801,11 @@ class DesktopAPI:
                         fen = str(item.get("fen") or "").strip()
                         item["played_uci"] = self._to_uci(fen, item.get("played_uci"))
                         item["best_uci"] = self._to_uci(fen, item.get("best_uci"))
-                        saved = prog_map.get(fen) or prog_map.get(self._fen_board_key(fen))
-                        item["status"] = saved["status"] if saved else "pending"
-                        item["attempts"] = saved["attempts"] if saved else 0
+                        self._apply_task_progress(item, prog_maps, active_mode)
                         deck.append(item)
-                    if any(d["status"] == "pending" for d in deck):
+                    if any(d["status"] not in excluded_statuses for d in deck):
                         return deck
-        return self.get_positions_by_filter(limit=20, exclude_solved=True, randomize=False)
+        return self.get_positions_by_filter(limit=20, exclude_solved=True, randomize=False, mode=active_mode)
 
     def save_trainer_result(
         self,
@@ -626,16 +820,19 @@ class DesktopAPI:
         clean_fen = str(fen or "").strip()
         if not clean_fen:
             return False
+        clean_mode = _normalize_mode(mode)
         now_ts = int(time.time())
         next_review = now_ts + (86400 if status in ("solved", "understood") else 14400)
-        task_hash = hashlib.sha256(f"{self._fen_board_key(clean_fen)}:{mode}".encode()).hexdigest()[:24]
+        task_hash = hashlib.sha256(f"{self._fen_board_key(clean_fen)}:{clean_mode}".encode()).hexdigest()[:24]
 
-        with closing(self._connect()) as conn:
+        with closing(self._connect(init_wal=True)) as conn:
             self._ensure_trainer_progress_table(conn)
             with conn:
                 existing = conn.execute(
-                    "SELECT id FROM trainer_progress WHERE task_hash = ? OR fen = ? ORDER BY id DESC LIMIT 1",
-                    (task_hash, clean_fen),
+                    "SELECT id FROM trainer_progress "
+                    "WHERE task_hash = ? OR (fen = ? AND COALESCE(mode, 'B') = ?) "
+                    "ORDER BY id DESC LIMIT 1",
+                    (task_hash, clean_fen, clean_mode),
                 ).fetchone()
                 if existing:
                     conn.execute(
@@ -645,7 +842,7 @@ class DesktopAPI:
                             elapsed_ms = ?, attempts = COALESCE(attempts, 0) + 1, last_seen = ?, next_review = ?
                         WHERE id = ?
                         """,
-                        (task_hash, clean_fen, status, mode, user_uci, elapsed_ms, now_ts, next_review, existing["id"]),
+                        (task_hash, clean_fen, status, clean_mode, user_uci, elapsed_ms, now_ts, next_review, existing["id"]),
                     )
                 else:
                     conn.execute(
@@ -654,7 +851,7 @@ class DesktopAPI:
                             (task_hash, task_type, fen, status, mode, user_uci, elapsed_ms, attempts, last_seen, next_review, created_at)
                         VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
                         """,
-                        (task_hash, task_type, clean_fen, status, mode, user_uci, elapsed_ms, now_ts, next_review, now_ts),
+                        (task_hash, task_type, clean_fen, status, clean_mode, user_uci, elapsed_ms, now_ts, next_review, now_ts),
                     )
         return True
 
@@ -733,17 +930,11 @@ class DesktopAPI:
     ) -> dict[str, Any]:
         sf = self._run_stockfish_multipv(fen, depth=15, multipv=3)
         if not sf.get("ok"):
-            is_ok = bool(expected_best_uci and user_uci == expected_best_uci)
+            # Честный возврат ошибки движка, чтобы UI не засчитал сбой как ошибку игрока
             return {
-                "ok": True,
-                "is_correct": is_ok,
-                "finished": True,
-                "best_uci": expected_best_uci or "",
-                "best_san": self._to_san(fen, expected_best_uci),
+                "ok": False,
+                "error": sf.get("error") or "Stockfish не смог оценить позицию",
                 "user_san": self._to_san(fen, user_uci),
-                "pv_line": "",
-                "eval_text": "—",
-                "eval_bar_pct": 50,
             }
 
         best_uci = sf["best_uci"]
@@ -753,7 +944,7 @@ class DesktopAPI:
         is_correct = user_uci == best_uci or (expected_best_uci is not None and user_uci == expected_best_uci)
         alt_accepted = False
 
-        # Проверяем равнозначные линии из MultiPV=3 (разница <= 45 с.п. или форсированный мат)
+        # Принимаем равнозначные линии из MultiPV=3 (разница <= 45 с.п. или форсированный мат)
         if not is_correct:
             for ln in sf.get("lines") or []:
                 if ln["first_uci"] == user_uci:
@@ -827,6 +1018,7 @@ class DesktopAPI:
                 "is_correct": True,
                 "alt_accepted": alt_accepted,
                 "finished": True,
+                "finish_reason": "Ход верный! Серия завершена (нет ответа движка).",
                 "fen_after_user": board.fen(),
                 "best_uci": best_uci,
                 "best_san": best_san,
@@ -853,7 +1045,7 @@ class DesktopAPI:
             "fen_after_opp": fen_after_opp,
             "opp_uci": opp_uci,
             "opp_san": opp_san,
-            "next_best_uci": (sf_opp.get("pv") or [None, None])[1] if len(sf_opp.get("pv") or []) >= 2 else None,
+            "next_best_uci": (sf_opp.get("pv") or [None, None])[1] if len(sf_opp.get("pv") or []) >= 2 else "",
             "best_uci": best_uci,
             "best_san": best_san,
             "user_san": user_san,
@@ -867,26 +1059,68 @@ class DesktopAPI:
     def get_recent_games(self, window_key: str = "90d", limit: int = 80) -> list[dict[str, Any]]:
         days = WINDOW_DAYS_MAP.get(window_key)
         cutoff = (int(time.time()) - days * 86400) if days is not None else None
+        target_limit = max(1, int(limit))
+        me_low = self._get_my_username().strip().lower()
+
         with closing(self._connect()) as conn:
             g_cols = self._resolve_game_cols(self._table_cols(conn, "games"))
-            rows = [dict(r) for r in conn.execute("SELECT * FROM games").fetchall()]
-        games = [self._normalize_game_row(r, g_cols, include_full=False) for r in rows]
+            select_sql = self._games_select_clause(g_cols, include_full=False)
+            where_parts: list[str] = []
+            params: list[Any] = []
+            if g_cols["is_cheater"]:
+                where_parts.append(f"COALESCE({g_cols['is_cheater']}, 0) = 0")
+            scale = self._detect_numeric_ts_scale(conn, g_cols["ts"]) if g_cols["ts"] else None
+            if cutoff is not None and g_cols["ts"] and scale is not None:
+                where_parts.append(f"{g_cols['ts']} >= ?")
+                params.append(cutoff * scale)
+            where_sql = f"WHERE {' AND '.join(where_parts)}" if where_parts else ""
+            if g_cols["ts"] and scale is not None:
+                order_sql = f"ORDER BY {g_cols['ts']} DESC LIMIT ?"
+                params.append(target_limit)
+            else:
+                order_sql = ""
+            rows = conn.execute(f"SELECT {select_sql} FROM games {where_sql} {order_sql}", params).fetchall()
+
+        games = [self._normalize_game_row(dict(r), g_cols, include_full=False, my_username_low=me_low) for r in rows]
         if cutoff is not None:
             games = [g for g in games if g["ts"] is not None and g["ts"] >= cutoff]
         games.sort(key=lambda g: g["ts"] or 0, reverse=True)
-        return games[: int(limit)]
+        return games[:target_limit]
 
     def get_game_review(self, game_url: str) -> dict[str, Any]:
+        me_low = self._get_my_username().strip().lower()
         with closing(self._connect()) as conn:
             g_cols = self._resolve_game_cols(self._table_cols(conn, "games"))
-            b_cols = self._resolve_blunder_cols(self._table_cols(conn, "blunders"))
+            b_table_cols = self._table_cols(conn, "blunders")
+            b_cols = self._resolve_blunder_cols(b_table_cols)
             g_url_col = g_cols["url"] or "url"
-            b_url_col = b_cols["url"] or "game_url"
-            game = conn.execute(f"SELECT * FROM games WHERE {g_url_col} = ? LIMIT 1", (game_url,)).fetchone()
-            blunders = conn.execute(f"SELECT * FROM blunders WHERE {b_url_col} = ? ORDER BY rowid ASC", (game_url,)).fetchall()
+            g_select_sql = self._games_select_clause(g_cols, include_full=True)
+            game = conn.execute(
+                f"SELECT {g_select_sql} FROM games WHERE {g_url_col} = ? LIMIT 1",
+                (game_url,),
+            ).fetchone()
+
+            my_blunders: list[dict[str, Any]] = []
+            opp_blunders: list[dict[str, Any]] = []
+            if b_table_cols and b_cols["url"]:
+                order_sql = f"ORDER BY {b_cols['ply']} ASC, rowid ASC" if b_cols["ply"] else "ORDER BY rowid ASC"
+                b_rows = conn.execute(
+                    f"SELECT * FROM blunders WHERE {b_cols['url']} = ? {order_sql}",
+                    (game_url,),
+                ).fetchall()
+                has_owner_col = "is_my_blunder" in b_table_cols
+                for b in b_rows:
+                    b_dict = dict(b)
+                    norm = self._normalize_blunder_row(b_dict, b_cols)
+                    if not has_owner_col or int(b_dict.get("is_my_blunder") or 0) == 1:
+                        my_blunders.append(norm)
+                    else:
+                        opp_blunders.append(norm)
+
         return {
-            "game": self._normalize_game_row(dict(game), g_cols, include_full=True) if game else {},
-            "blunders": [self._normalize_blunder_row(dict(b), b_cols) for b in blunders],
+            "game": self._normalize_game_row(dict(game), g_cols, include_full=True, my_username_low=me_low) if game else {},
+            "blunders": my_blunders,
+            "opp_blunders": opp_blunders,
         }
 
     def start_sparring(self, scenario: str = "standard", user_color: str = "random") -> dict[str, Any]:
@@ -929,3 +1163,22 @@ class DesktopAPI:
 
     def run_pipeline_async(self) -> dict[str, Any]:
         return {"started": False, "error": "Используйте sync_github_now на Android"}
+
+
+def _start_desktop() -> None:
+    if webview is None:
+        raise RuntimeError("pywebview не установлен")
+    api = DesktopAPI()
+    webview.create_window(
+        f"Chess Analytics — {api._get_my_username()}",
+        str(UI_PATH),
+        js_api=api,
+        width=1320,
+        height=860,
+        min_size=(400, 640),
+    )
+    webview.start(debug=False)
+
+
+if __name__ == "__main__":
+    _start_desktop()

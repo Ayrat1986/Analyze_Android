@@ -1,6 +1,6 @@
 // File: app/src/main/assets/ui/app.js
-// Version: v30.4
-// Date: 2026-12-17
+// Version: v30.5
+// Date: 2026-12-19
 
 import { Chessboard, FEN, COLOR, INPUT_EVENT_TYPE } from "./vendor/cm-chessboard/Chessboard.js";
 import { Arrows, ARROW_TYPE } from "./vendor/cm-chessboard/extensions/arrows/Arrows.js";
@@ -53,6 +53,16 @@ function formatSigned(val) {
 function formatPctOrDash(val) {
   if (val === undefined || val === null || val === "") return "—";
   return `${val}%`;
+}
+
+function fenKey(fen) {
+  if (!fen) return "";
+  return String(fen).trim().split(/\s+/).slice(0, 4).join(" ");
+}
+
+function sameFen(a, b) {
+  if (!a || !b) return false;
+  return a === b || fenKey(a) === fenKey(b);
 }
 
 function formatFreezeDisplay(obj, kind) {
@@ -124,7 +134,11 @@ function createChess(fen) {
   try {
     return fen ? new window.Chess(fen) : new window.Chess();
   } catch (_) {
-    return new window.Chess();
+    try {
+      return new window.Chess();
+    } catch (__) {
+      return null;
+    }
   }
 }
 
@@ -187,6 +201,11 @@ function isSpecialChessMove(mv) {
   return Boolean(mv && (mv.promotion || (mv.flags && /[kqep]/.test(mv.flags))));
 }
 
+function syncDailyDeckStatus(fen, status) {
+  const dItem = state.dailyDeck.find((d) => sameFen(d.fen, fen));
+  if (dItem) dItem.status = status;
+}
+
 const state = {
   activeTab: "overview",
   activeWindow: "1d",
@@ -199,6 +218,7 @@ const state = {
   deckFilterLabel: null,
   taskIdx: 0,
   taskSeq: 0,
+  trainerSfSeq: 0,
   trainerMode: "B",
   taskStartMs: 0,
   timerHandle: null,
@@ -314,8 +334,7 @@ function drawArrow(board, uci, type) {
 
 function resizeChartsForTab(tabName) {
   const map = {
-    overview: ["radar"],
-    progress: ["progress"],
+    overview: ["radar", "progress"],
     middlegame: ["mg"],
     psychology: ["patterns"],
     review: ["revEval"],
@@ -401,6 +420,7 @@ async function loadAllData(preserveTrainerTask) {
   renderProgressChart();
   renderOpeningsTable();
   renderRatingBuckets();
+  if (state.activeTab === "sparring") refreshSparringHistory();
   await selectWindow(state.activeWindow);
 }
 
@@ -421,6 +441,7 @@ async function bootstrap() {
   }
 
   state.board = createBoardInstance("trainer-board", { animationDuration: 150 });
+  updateTrainerModeButtons();
   bindEvents();
   try {
     await loadAllData(false);
@@ -432,9 +453,12 @@ async function bootstrap() {
   }
 
   if (state.deck.length === 0) {
-    document.getElementById("trainer-header").textContent = "Колода пуста — нажмите «↻ Новая колода»";
-    document.getElementById("trainer-feedback").textContent =
-      "Выберите дебют/паттерн ошибки либо нажмите «↻ Новая колода» для загрузки задач.";
+    const hdr = document.getElementById("trainer-header");
+    const fb = document.getElementById("trainer-feedback");
+    if (hdr) hdr.textContent = "Колода пуста — нажмите «↻ Новая колода»";
+    if (fb) {
+      fb.textContent = "Выберите дебют/паттерн ошибки либо нажмите «↻ Новая колода» для загрузки задач.";
+    }
   }
 }
 
@@ -553,114 +577,120 @@ async function selectWindow(winKey) {
   });
 
   const snap = state.windowsCache[winKey];
-  if (snap) {
-    if (snap.schema_version && snap.schema_version !== EXPECTED_SCHEMA) {
-      document.getElementById("alerts-box").innerHTML =
-        `<div class="alert-item danger">Несовпадение версии схемы (${escapeHtml(snap.schema_version)} ≠ ${EXPECTED_SCHEMA}). Нажмите «Обновить».</div>`;
-    } else {
-      const slices = getWindowSlices(snap);
-      const { clean, all, nClean, nAll, isFallback } = slices;
-      const kpi = clean.kpi || {};
-      const allKpi = all?.kpi || null;
-      const contours = clean.contours || {};
-      const allContours = all?.contours || null;
-      const band = clean.acpl_band || {};
-      const allBand = all?.acpl_band || null;
-      const winTitle = WIN_LABELS[winKey] || winKey;
+  const winTitle = WIN_LABELS[winKey] || winKey;
 
-      document.getElementById("blade-badge").textContent = kpi.blade || "⚔️ Форма";
-      document.getElementById("meta-stamp").textContent = all
-        ? (isFallback ? `${winTitle} • 0 чист. / ${nAll} все` : `${winTitle} • ${nClean} чист. / ${nAll} все`)
-        : `${winTitle} • ${nClean} парт.`;
+  if (!snap) {
+    const stampEl = document.getElementById("meta-stamp");
+    if (stampEl) stampEl.textContent = `${winTitle} • нет данных`;
+  } else if (snap.schema_version && snap.schema_version !== EXPECTED_SCHEMA) {
+    document.getElementById("alerts-box").innerHTML =
+      `<div class="alert-item danger">Несовпадение версии схемы (${escapeHtml(snap.schema_version)} ≠ ${EXPECTED_SCHEMA}). Нажмите «Обновить».</div>`;
+  } else {
+    const slices = getWindowSlices(snap);
+    const { clean, all, nClean, nAll, isFallback } = slices;
+    const kpi = clean.kpi || {};
+    const allKpi = all?.kpi || null;
+    const contours = clean.contours || {};
+    const allContours = all?.contours || null;
+    const band = clean.acpl_band || {};
+    const allBand = all?.acpl_band || null;
 
-      document.getElementById("kpi-rating").textContent = kpi.rating ?? "—";
-      document.getElementById("kpi-home").textContent =
-        allKpi ? `Дом: ${kpi.home_rating ?? "—"} • все: ${allKpi.home_rating ?? "—"}` : `Дом: ${kpi.home_rating ?? "—"}`;
+    document.getElementById("blade-badge").textContent = kpi.blade || "⚔️ Форма";
+    document.getElementById("meta-stamp").textContent = all
+      ? (isFallback ? `${winTitle} • 0 чист. / ${nAll} все` : `${winTitle} • ${nClean} чист. / ${nAll} все`)
+      : `${winTitle} • ${nClean} парт.`;
 
-      document.getElementById("kpi-combr").textContent = kpi.combr ?? "—";
-      document.getElementById("kpi-window-label").textContent = allKpi
-        ? `${winTitle} (чист. n=${nClean}${isFallback ? "*" : ""}) • все: ${allKpi.combr ?? "—"} (n=${nAll})`
-        : `${winTitle} (n=${snap.n_games ?? 0})`;
+    document.getElementById("kpi-rating").textContent = kpi.rating ?? "—";
+    document.getElementById("kpi-home").textContent =
+      allKpi ? `Дом: ${kpi.home_rating ?? "—"} • все: ${allKpi.home_rating ?? "—"}` : `Дом: ${kpi.home_rating ?? "—"}`;
 
-      document.getElementById("kpi-perf").textContent = kpi.perf ?? "—";
-      document.getElementById("kpi-winpct").textContent = allKpi
-        ? `Очки: ${kpi.win_pct ?? "—"}% • все: ${allKpi.perf ?? "—"} (${allKpi.win_pct ?? "—"}%)`
-        : `Очки: ${kpi.win_pct ?? "—"}%`;
+    document.getElementById("kpi-combr").textContent = kpi.combr ?? "—";
+    document.getElementById("kpi-window-label").textContent = allKpi
+      ? `${winTitle} (чист. n=${nClean}${isFallback ? "*" : ""}) • все: ${allKpi.combr ?? "—"} (n=${nAll})`
+      : `${winTitle} (n=${snap.n_games ?? 0})`;
 
-      document.getElementById("kpi-acpl").textContent = kpi.acpl_median ?? "—";
-      document.getElementById("kpi-acpl-avg").textContent = allKpi
-        ? `Ср: ${kpi.acpl_avg ?? "—"} • все: ${allKpi.acpl_median ?? "—"}/${allKpi.acpl_avg ?? "—"}`
-        : `Ср: ${kpi.acpl_avg ?? "—"}`;
-      document.getElementById("kpi-std").textContent = allBand
-        ? `StdDev: ${band.std ?? "—"} • все: ${allBand.std ?? "—"}`
-        : `StdDev: ${band.std ?? "—"}`;
+    document.getElementById("kpi-perf").textContent = kpi.perf ?? "—";
+    document.getElementById("kpi-winpct").textContent = allKpi
+      ? `Очки: ${kpi.win_pct ?? "—"}% • все: ${allKpi.perf ?? "—"} (${allKpi.win_pct ?? "—"}%)`
+      : `Очки: ${kpi.win_pct ?? "—"}%`;
 
-      const delta = kpi.delta !== undefined && kpi.delta !== null && kpi.delta !== "" ? Number(kpi.delta) : null;
-      const deltaEl = document.getElementById("kpi-delta");
-      deltaEl.textContent = delta !== null && !Number.isNaN(delta) ? formatSigned(delta) : "—";
-      deltaEl.className =
-        "kpi-value " + (delta === null || Number.isNaN(delta) ? "" : Math.abs(delta) <= 20 ? "c-green" : Math.abs(delta) <= 60 ? "c-amber" : "c-red");
-      const deltaSubEl = document.getElementById("kpi-delta-sub");
-      if (deltaSubEl) {
-        deltaSubEl.textContent = allKpi ? `CombR − Дом • все: ${formatSigned(allKpi.delta)}` : "CombR − Дом";
-      }
+    document.getElementById("kpi-acpl").textContent = kpi.acpl_median ?? "—";
+    document.getElementById("kpi-acpl-avg").textContent = allKpi
+      ? `Ср: ${kpi.acpl_avg ?? "—"} • все: ${allKpi.acpl_median ?? "—"}/${allKpi.acpl_avg ?? "—"}`
+      : `Ср: ${kpi.acpl_avg ?? "—"}`;
+    document.getElementById("kpi-std").textContent = allBand
+      ? `StdDev: ${band.std ?? "—"} • все: ${allBand.std ?? "—"}`
+      : `StdDev: ${band.std ?? "—"}`;
 
-      document.getElementById("kpi-hunter").textContent = contours.hunter_index ?? "—";
-      document.getElementById("kpi-hunter-pct").textContent = allContours
-        ? `Охотник: ${contours.hunter_pct ?? "—"}% • все: ${allContours.hunter_index ?? "—"} (${allContours.hunter_pct ?? "—"}%)`
-        : `Охотник: ${contours.hunter_pct ?? "—"}% партий`;
-
-      renderSessionBanner(snap.session || {});
-      renderDualSliceCard(slices, winKey);
-
-      document.getElementById("alerts-box").innerHTML = (snap.alerts || [])
-        .map((a) => `<div class="alert-item ${escapeHtml(a.level)}">${escapeHtml(a.text)}</div>`)
-        .join("");
-
-      const p10 = Number(band.p10 ?? 20);
-      const p50 = Number(band.p50 ?? 40);
-      const p90 = Number(band.p90 ?? 90);
-      const leftPct = Math.min(90, Math.max(0, (p10 / 120) * 100));
-      const rightPct = Math.max(0, Math.min(100 - leftPct - 2, 100 - (p90 / 120) * 100));
-      document.getElementById("band-fill").style.left = `${leftPct}%`;
-      document.getElementById("band-fill").style.right = `${rightPct}%`;
-      document.getElementById("band-median").style.left = `${Math.min(98, Math.max(2, (p50 / 120) * 100))}%`;
-      document.getElementById("acpl-band-text").textContent = allBand
-        ? `P10: ${p10} | P50: ${p50} | P90: ${p90} • все: ${allBand.p10 ?? "—"}/${allBand.p50 ?? "—"}/${allBand.p90 ?? "—"}`
-        : `P10: ${p10} | P50: ${p50} | P90: ${p90}`;
-
-      document.getElementById("contour-diffs").textContent = allContours
-        ? `ΔGS: ${contours.d_gs ?? 0} | ΔAS: ${contours.d_as ?? 0} • все: ${allContours.d_gs ?? 0} | ${allContours.d_as ?? 0}`
-        : `ΔGS: ${contours.d_gs ?? 0} | ΔAS: ${contours.d_as ?? 0}`;
-
-      const pillSub = (val) => (allContours ? `<span class="kpi-sub">все: ${escapeHtml(val ?? "—")}</span>` : "");
-      document.getElementById("contour-pills").innerHTML = `
-        <div class="contour-pill"><span class="c-label">GameR (Мысль)</span><span class="c-val">${escapeHtml(contours.game_r ?? "—")}</span>${pillSub(allContours?.game_r)}</div>
-        <div class="contour-pill"><span class="c-label">SpeedR (Темп)</span><span class="c-val">${escapeHtml(contours.speed_r ?? "—")}</span>${pillSub(allContours?.speed_r)}</div>
-        <div class="contour-pill"><span class="c-label">AggrR (Натиск)</span><span class="c-val">${escapeHtml(contours.aggr_r ?? "—")}</span>${pillSub(allContours?.aggr_r)}</div>
-        <div class="contour-pill"><span class="c-label">StateR (Устойч.)</span><span class="c-val">${escapeHtml(contours.state_r ?? "—")}</span>${pillSub(allContours?.state_r)}</div>
-      `;
-
-      const cleanRadar = [
-        Number(contours.game_r || 2500),
-        Number(contours.speed_r || 2500),
-        Number(contours.aggr_r || 2500),
-        Number(contours.state_r || 2500),
-      ];
-      const allRadar = allContours
-        ? [
-            Number(allContours.game_r || 2500),
-            Number(allContours.speed_r || 2500),
-            Number(allContours.aggr_r || 2500),
-            Number(allContours.state_r || 2500),
-          ]
-        : null;
-      updateRadarChart(cleanRadar, allRadar);
-
-      renderMiddlegame(clean.middlegame || {}, all?.middlegame || null);
-      renderPsychology(clean.psychology || {}, all?.psychology || null);
-      renderTime(snap.time || {}, slices, clean.middlegame || {}, all?.middlegame || null);
+    const delta = kpi.delta !== undefined && kpi.delta !== null && kpi.delta !== "" ? Number(kpi.delta) : null;
+    const deltaEl = document.getElementById("kpi-delta");
+    deltaEl.textContent = delta !== null && !Number.isNaN(delta) ? formatSigned(delta) : "—";
+    deltaEl.className =
+      "kpi-value " + (delta === null || Number.isNaN(delta) ? "" : Math.abs(delta) <= 20 ? "c-green" : Math.abs(delta) <= 60 ? "c-amber" : "c-red");
+    const deltaSubEl = document.getElementById("kpi-delta-sub");
+    if (deltaSubEl) {
+      deltaSubEl.textContent = allKpi ? `CombR − Дом • все: ${formatSigned(allKpi.delta)}` : "CombR − Дом";
     }
+
+    document.getElementById("kpi-hunter").textContent = contours.hunter_index ?? "—";
+    document.getElementById("kpi-hunter-pct").textContent = allContours
+      ? `Охотник: ${contours.hunter_pct ?? "—"}% • все: ${allContours.hunter_index ?? "—"} (${allContours.hunter_pct ?? "—"}%)`
+      : `Охотник: ${contours.hunter_pct ?? "—"}% партий`;
+
+    renderSessionBanner(snap.session || {});
+    renderDualSliceCard(slices, winKey);
+
+    document.getElementById("alerts-box").innerHTML = (snap.alerts || [])
+      .map((a) => `<div class="alert-item ${escapeHtml(a.level)}">${escapeHtml(a.text)}</div>`)
+      .join("");
+
+    const p10 = Number.isFinite(Number(band.p10)) ? Number(band.p10) : 20;
+    const p50 = Number.isFinite(Number(band.p50)) ? Number(band.p50) : 40;
+    const p90 = Number.isFinite(Number(band.p90)) ? Number(band.p90) : 90;
+    const leftPct = Math.min(90, Math.max(0, (p10 / 120) * 100));
+    const rightPct = Math.max(0, Math.min(100 - leftPct - 2, 100 - (p90 / 120) * 100));
+    document.getElementById("band-fill").style.left = `${leftPct}%`;
+    document.getElementById("band-fill").style.right = `${rightPct}%`;
+    document.getElementById("band-median").style.left = `${Math.min(98, Math.max(2, (p50 / 120) * 100))}%`;
+    document.getElementById("acpl-band-text").textContent = allBand
+      ? `P10: ${p10} | P50: ${p50} | P90: ${p90} • все: ${allBand.p10 ?? "—"}/${allBand.p50 ?? "—"}/${allBand.p90 ?? "—"}`
+      : `P10: ${p10} | P50: ${p50} | P90: ${p90}`;
+
+    document.getElementById("contour-diffs").textContent = allContours
+      ? `ΔGS: ${contours.d_gs ?? 0} | ΔAS: ${contours.d_as ?? 0} • все: ${allContours.d_gs ?? 0} | ${allContours.d_as ?? 0}`
+      : `ΔGS: ${contours.d_gs ?? 0} | ΔAS: ${contours.d_as ?? 0}`;
+
+    const pillSub = (val) => (allContours ? `<span class="kpi-sub">все: ${escapeHtml(val ?? "—")}</span>` : "");
+    document.getElementById("contour-pills").innerHTML = `
+      <div class="contour-pill"><span class="c-label">GameR (Мысль)</span><span class="c-val">${escapeHtml(contours.game_r ?? "—")}</span>${pillSub(allContours?.game_r)}</div>
+      <div class="contour-pill"><span class="c-label">SpeedR (Темп)</span><span class="c-val">${escapeHtml(contours.speed_r ?? "—")}</span>${pillSub(allContours?.speed_r)}</div>
+      <div class="contour-pill"><span class="c-label">AggrR (Натиск)</span><span class="c-val">${escapeHtml(contours.aggr_r ?? "—")}</span>${pillSub(allContours?.aggr_r)}</div>
+      <div class="contour-pill"><span class="c-label">StateR (Устойч.)</span><span class="c-val">${escapeHtml(contours.state_r ?? "—")}</span>${pillSub(allContours?.state_r)}</div>
+    `;
+
+    const toContourNum = (v) => {
+      const n = Number(v);
+      return Number.isFinite(n) && n > 0 ? n : 2500;
+    };
+    const cleanRadar = [
+      toContourNum(contours.game_r),
+      toContourNum(contours.speed_r),
+      toContourNum(contours.aggr_r),
+      toContourNum(contours.state_r),
+    ];
+    const allRadar = allContours
+      ? [
+          toContourNum(allContours.game_r),
+          toContourNum(allContours.speed_r),
+          toContourNum(allContours.aggr_r),
+          toContourNum(allContours.state_r),
+        ]
+      : null;
+    updateRadarChart(cleanRadar, allRadar);
+
+    renderMiddlegame(clean.middlegame || {}, all?.middlegame || null);
+    renderPsychology(clean.psychology || {}, all?.psychology || null);
+    renderTime(snap.time || {}, slices, clean.middlegame || {}, all?.middlegame || null);
   }
 
   if (api()) {
@@ -678,11 +708,12 @@ async function selectWindow(winKey) {
 
 // --- ГРАФИКИ ---
 function updateRadarChart(cleanValues, allValues) {
-  if (!window.Chart) return;
+  const canvas = document.getElementById("chart-radar");
+  if (!window.Chart || !canvas) return;
   const labels = ["GameR", "SpeedR", "AggrR", "StateR"];
-  const combined = allValues ? [...cleanValues, ...allValues] : [...cleanValues];
-  let minVal = Math.max(1200, Math.floor((Math.min(...combined) - 80) / 50) * 50);
-  let maxVal = Math.min(3250, Math.ceil((Math.max(...combined) + 80) / 50) * 50);
+  const combined = (allValues ? [...cleanValues, ...allValues] : [...cleanValues]).filter((v) => Number.isFinite(v));
+  let minVal = combined.length ? Math.max(1200, Math.floor((Math.min(...combined) - 80) / 50) * 50) : 2300;
+  let maxVal = combined.length ? Math.min(3250, Math.ceil((Math.max(...combined) + 80) / 50) * 50) : 2700;
   if (minVal >= maxVal) {
     minVal = Math.max(1200, maxVal - 100);
     maxVal = Math.min(3250, minVal + 200);
@@ -709,7 +740,7 @@ function updateRadarChart(cleanValues, allValues) {
   }
 
   if (!state.charts.radar) {
-    state.charts.radar = new Chart(document.getElementById("chart-radar"), {
+    state.charts.radar = new Chart(canvas, {
       type: "radar",
       data: { labels, datasets },
       options: {
@@ -743,15 +774,16 @@ function updateRadarChart(cleanValues, allValues) {
 }
 
 function renderProgressChart() {
-  if (!window.Chart) return;
-  const blocks = state.globals.progress?.blocks || [];
+  const canvas = document.getElementById("chart-progress");
+  if (!window.Chart || !canvas) return;
+  const blocks = Array.isArray(state.globals.progress?.blocks) ? state.globals.progress.blocks : [];
   if (state.charts.progress) {
     state.charts.progress.data.labels = blocks.map((b) => b.block);
     state.charts.progress.data.datasets[0].data = blocks.map((b) => b.avg_rating);
     state.charts.progress.update();
     return;
   }
-  state.charts.progress = new Chart(document.getElementById("chart-progress"), {
+  state.charts.progress = new Chart(canvas, {
     type: "line",
     data: {
       labels: blocks.map((b) => b.block),
@@ -805,12 +837,20 @@ function renderSfLines(containerId, lines, board, onPick) {
 }
 
 // --- УМНЫЙ ТРЕНАЖЁР БЕЗ СБРОСА ПОЗИЦИИ (MultiPV=3) ---
+function updateTrainerModeButtons() {
+  document.getElementById("btn-mode-a")?.classList.toggle("btn-primary", state.trainerMode === "A");
+  document.getElementById("btn-mode-b")?.classList.toggle("btn-primary", state.trainerMode === "B");
+}
+
 function updateTrainerEval(barPct, text) {
-  if (barPct !== undefined && barPct !== null) {
-    document.getElementById("trainer-eval-fill").style.height = `${barPct}%`;
+  const fillEl = document.getElementById("trainer-eval-fill");
+  const badgeEl = document.getElementById("trainer-eval-badge");
+  if (fillEl && barPct !== undefined && barPct !== null && Number.isFinite(Number(barPct))) {
+    const clamped = Math.max(0, Math.min(100, Number(barPct)));
+    fillEl.style.height = `${clamped}%`;
   }
-  if (text !== undefined && text !== null) {
-    document.getElementById("trainer-eval-badge").textContent = text;
+  if (badgeEl && text !== undefined && text !== null) {
+    badgeEl.textContent = String(text);
   }
 }
 
@@ -876,6 +916,7 @@ function loadTask(idx) {
   clearInterval(state.timerHandle);
   clearTimeout(state.replyTimeout);
   state.taskSeq += 1;
+  state.trainerSfSeq += 1;
   state.busyChecking = false;
 
   state.taskIdx = (idx + state.deck.length) % state.deck.length;
@@ -886,6 +927,8 @@ function loadTask(idx) {
   state.stepNum = 1;
   state.stepFailedOnce = false;
   state.solvedLine = [];
+
+  updateTrainerModeButtons();
 
   const prefix = state.deckFilterLabel ? `[${state.deckFilterLabel}] ` : "";
   const slotTxt = task.slot_index ? ` (слот #${task.slot_index})` : "";
@@ -953,19 +996,26 @@ function attachUserBoardInput(task) {
 }
 
 function startModeB(task) {
+  const seq = state.taskSeq;
   document.getElementById("mode-a-controls").style.display = "none";
+  document.getElementById("trainer-timer").textContent = "0.0с";
   const fb = document.getElementById("trainer-feedback");
   fb.className = "alert-item info";
   fb.textContent = `Ход ${task.side === "w" ? "белых" : "чёрных"}. Найди сильнейшее продолжение (серия от ${MIN_USER_MOVES} ходов).`;
 
   attachUserBoardInput(task);
   state.timerHandle = setInterval(() => {
+    if (seq !== state.taskSeq) {
+      clearInterval(state.timerHandle);
+      return;
+    }
     document.getElementById("trainer-timer").textContent = `${((performance.now() - state.taskStartMs) / 1000).toFixed(1)}с`;
   }, 100);
 }
 
 async function handleModeBMove(task, userUci) {
   const seq = state.taskSeq;
+  state.trainerSfSeq += 1;
   state.busyChecking = true;
   state.board?.disableMoveInput();
   state.sessionDirty = true;
@@ -1034,6 +1084,7 @@ async function handleModeBMove(task, userUci) {
       const elapsed = Math.round(performance.now() - state.taskStartMs);
       const st = isRepeat ? "repeated_blunder" : "failed";
       task.status = st;
+      syncDailyDeckStatus(task.fen, st);
       renderDeckPills();
       try {
         await api().save_trainer_result(task.fen, task.best_uci, "B", st, userUci, elapsed);
@@ -1060,8 +1111,7 @@ async function handleModeBMove(task, userUci) {
     playSound("success");
     state.board?.addMarker(MARKER_TYPE.circle, userUci.slice(2, 4));
     task.status = "solved";
-    const dItem = state.dailyDeck.find((d) => d.fen === task.fen);
-    if (dItem) dItem.status = "solved";
+    syncDailyDeckStatus(task.fen, "solved");
 
     updateTrainerMeta(task);
     renderDeckPills();
@@ -1082,6 +1132,7 @@ async function handleModeBMove(task, userUci) {
   state.replyTimeout = setTimeout(async () => {
     if (seq !== state.taskSeq) return;
     playSound("move");
+    state.trainerSfSeq += 1;
     state.currentFen = res.fen_after_opp;
     state.expectedBestUci = res.next_best_uci || "";
     state.stepNum += 1;
@@ -1347,7 +1398,7 @@ async function requestSparringEngineMove(seq) {
   } catch (err) {
     if (!state.spar.active || seq !== state.spar.gameSeq) return;
     statusEl.className = "alert-item danger";
-    statusEl.textContent = `Ошибка движка: ${err?.message || err}`;
+    statusEl.textContent = `Ошибка движка: ${err?.message || err}. Нажмите «↺ Новая» для перезапуска.`;
     state.spar.thinking = false;
     return;
   }
@@ -1358,7 +1409,7 @@ async function requestSparringEngineMove(seq) {
 
   if (!res || !res.ok || !res.best_uci) {
     statusEl.className = "alert-item danger";
-    statusEl.textContent = `Ошибка движка: ${res?.error || "нет хода"}`;
+    statusEl.textContent = `Ошибка движка: ${res?.error || "нет хода"}. Нажмите «↺ Новая» для перезапуска.`;
     state.spar.thinking = false;
     return;
   }
@@ -1470,13 +1521,17 @@ async function refreshSparringHistory() {
     return;
   }
   const tbody = document.getElementById("spar-history-tbody");
+  if (!tbody) return;
   if (!rows || !rows.length) {
     tbody.innerHTML = `<tr><td colspan="6" class="kpi-sub">Пока нет сыгранных спаррингов.</td></tr>`;
     return;
   }
   tbody.innerHTML = rows
     .map((r) => {
-      const dtStr = new Date(Number(r.played_at) * 1000).toLocaleString("ru-RU", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
+      const ts = Number(r.played_at);
+      const dtStr = Number.isFinite(ts) && ts > 0
+        ? new Date(ts * 1000).toLocaleString("ru-RU", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" })
+        : "—";
       const modeShort = r.mode === "predator" ? "Хищник" : "Класс.";
       const cls = r.result === "1" ? "c-green" : r.result === "0" ? "c-red" : "";
       return `<tr>
@@ -1505,13 +1560,15 @@ function renderOpeningsTable() {
   );
   document.getElementById("openings-tbody").innerHTML = rows
     .map((o) => {
+      const scoreNum = Number(o.score_pct);
+      const scoreCls = Number.isFinite(scoreNum) ? (scoreNum < 42 ? "c-red" : scoreNum >= 58 ? "c-green" : "") : "";
       const lineHtml = o.opening_line ? `<div class="kpi-sub mono">${escapeHtml(o.opening_line)}</div>` : "";
       return `<tr class="clickable" data-eco="${escapeHtml(o.eco)}" data-side="${escapeHtml(o.side)}" data-name="${escapeHtml(o.name || "")}" data-line="${escapeHtml(o.opening_line || "")}" data-games="${escapeHtml(o.games)}" data-score="${escapeHtml(o.score_pct)}" data-acpl="${escapeHtml(o.avg_acpl)}">
         <td class="mono">${escapeHtml(o.eco)}</td>
         <td><div>${escapeHtml(o.name || "—")}</div>${lineHtml}</td>
         <td>${o.side === "white" ? "Белые" : o.side === "black" ? "Чёрные" : escapeHtml(o.side)}</td>
         <td class="num">${escapeHtml(o.games)}</td>
-        <td class="num ${o.score_pct < 42 ? "c-red" : o.score_pct >= 58 ? "c-green" : ""}">${escapeHtml(o.score_pct)}%</td>
+        <td class="num ${scoreCls}">${escapeHtml(o.score_pct)}%</td>
         <td class="num">${escapeHtml(o.avg_acpl)}</td>
       </tr>`;
     })
@@ -1574,7 +1631,7 @@ async function openOpeningDrawer(dataset) {
       .join("");
     listEl.querySelectorAll("button[data-open-pos]").forEach((btn) => {
       btn.onclick = () => {
-        state.deck = list;
+        state.deck = [...list];
         state.deckFilterLabel = `${eco} (${sideRu})`;
         closeDrawer();
         switchTab("trainer");
@@ -1607,10 +1664,10 @@ function renderMiddlegame(mg, mgAll) {
     })
     .join("");
 
-  const allMedSub = mgAll?.first_blunder_median_move !== undefined
+  const allMedSub = mgAll?.first_blunder_median_move !== undefined && mgAll?.first_blunder_median_move !== null
     ? `<div class="kpi-sub">Все партии: ${escapeHtml(mgAll.first_blunder_median_move)} ход</div>`
     : "";
-  const allSlivSub = mgAll?.sliv_plus3_pct !== undefined
+  const allSlivSub = mgAll?.sliv_plus3_pct !== undefined && mgAll?.sliv_plus3_pct !== null
     ? `<div class="kpi-sub">Все партии: ${escapeHtml(mgAll.sliv_plus3_pct)}%</div>`
     : "";
   const allPhasesLine = allPhases
@@ -1643,7 +1700,8 @@ function renderMiddlegame(mg, mgAll) {
     </div>
   `;
 
-  if (!window.Chart) return;
+  const canvas = document.getElementById("chart-middlegame");
+  if (!window.Chart || !canvas) return;
   if (state.charts.mg) {
     state.charts.mg.data.labels = labels;
     state.charts.mg.data.datasets[0].data = times;
@@ -1651,7 +1709,7 @@ function renderMiddlegame(mg, mgAll) {
     state.charts.mg.update();
     return;
   }
-  state.charts.mg = new Chart(document.getElementById("chart-middlegame"), {
+  state.charts.mg = new Chart(canvas, {
     type: "bar",
     data: {
       labels,
@@ -1686,7 +1744,7 @@ function renderPsychology(psych, psychAll) {
       const allCnt = allPatterns[key];
       const pct = total > 0 ? Math.round((100 * cnt) / total) : 0;
       const titleRu = labelPattern(key);
-      const allNote = allCnt !== undefined ? ` • все: ${allCnt}` : "";
+      const allNote = allCnt !== undefined && allCnt !== null ? ` • все: ${allCnt}` : "";
       return `<div style="display:flex; justify-content:space-between; align-items:center; gap:10px; padding:8px 10px; background:var(--bg); border:1px solid var(--border); border-radius:6px;">
         <div>
           <div style="color:#fff; font-weight:500;">${escapeHtml(titleRu)}</div>
@@ -1697,10 +1755,10 @@ function renderPsychology(psych, psychAll) {
     })
     .join("");
 
-  const allFirstSub = psychAll?.first_blunder_move !== undefined
+  const allFirstSub = psychAll?.first_blunder_move !== undefined && psychAll?.first_blunder_move !== null
     ? `<div class="kpi-sub">Все партии: ${escapeHtml(psychAll.first_blunder_move)} ход</div>`
     : "";
-  const allCascSub = psychAll?.cascade_pct !== undefined
+  const allCascSub = psychAll?.cascade_pct !== undefined && psychAll?.cascade_pct !== null
     ? `<div class="kpi-sub">Все партии: ${escapeHtml(psychAll.cascade_pct)}%</div>`
     : "";
 
@@ -1726,18 +1784,22 @@ function renderPsychology(psych, psychAll) {
     btn.onclick = () => launchFilteredTrainer(null, null, btn.dataset.trainPattern, btn.dataset.patternTitle);
   });
 
-  if (!window.Chart) return;
+  const canvas = document.getElementById("chart-patterns");
+  if (!window.Chart || !canvas) return;
   if (state.charts.patterns) {
     state.charts.patterns.data.labels = ruLabels;
     state.charts.patterns.data.datasets[0].data = counts;
     state.charts.patterns.update();
     return;
   }
-  state.charts.patterns = new Chart(document.getElementById("chart-patterns"), {
+  state.charts.patterns = new Chart(canvas, {
     type: "doughnut",
     data: {
       labels: ruLabels,
-      datasets: [{ data: counts, backgroundColor: ["#cc3333", "#e69f00", "#26c2a3", "#629924", "#8b8987", "#9b59b6"] }],
+      datasets: [{
+        data: counts,
+        backgroundColor: ["#cc3333", "#e69f00", "#26c2a3", "#629924", "#8b8987", "#9b59b6", "#3498db", "#e67e22"],
+      }],
     },
     options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { labels: { color: "#bababa" } } } },
   });
@@ -1761,11 +1823,11 @@ function renderTime(t, slices, mg, mgAll) {
 
   const freezeTxt = formatFreezeDisplay(t, "window");
   const avgTimeAll = t.avg_move_time_all ?? all?.avg_move_time;
-  const avgTimeSub = avgTimeAll !== undefined
+  const avgTimeSub = avgTimeAll !== undefined && avgTimeAll !== null
     ? `Без лагов • все: ${avgTimeAll} с`
     : "По партиям без лагов";
 
-  const cleanFlagsNote = clean.timeout_count !== undefined
+  const cleanFlagsNote = clean.timeout_count !== undefined && clean.timeout_count !== null
     ? ` • чист.: ${clean.timeout_count}${isFallback ? "*" : ""} из ${clean.n_games ?? nClean}`
     : "";
 
@@ -1803,13 +1865,15 @@ function renderRatingBuckets() {
     return;
   }
   tbody.innerHTML = buckets
-    .map(
-      (b) => `<tr>
+    .map((b) => {
+      const pct = Number(b.win_pct);
+      const cls = Number.isFinite(pct) ? (pct < 40 ? "c-red" : pct >= 55 ? "c-green" : "") : "";
+      return `<tr>
         <td class="mono">${escapeHtml(b.bucket)}</td>
         <td class="num">${escapeHtml(b.games)}</td>
-        <td class="num ${b.win_pct < 40 ? "c-red" : b.win_pct >= 55 ? "c-green" : ""}">${escapeHtml(b.win_pct)}%</td>
-      </tr>`
-    )
+        <td class="num ${cls}">${escapeHtml(b.win_pct)}%</td>
+      </tr>`;
+    })
     .join("");
 }
 
@@ -1856,14 +1920,8 @@ async function openOpponentDrawer(oppName) {
   if (dSeq !== state.drawerSeq) return;
   const games = data?.games || [];
 
-  body.innerHTML = `
-    <div class="grid-3" style="margin-bottom:14px;">
-      <div class="kpi-card"><div class="kpi-label">Партий</div><div class="kpi-value" style="font-size:20px;">${escapeHtml(data?.total ?? 0)}</div></div>
-      <div class="kpi-card"><div class="kpi-label">Счёт</div><div class="kpi-value" style="font-size:18px;">+${escapeHtml(data?.wins ?? 0)} =${escapeHtml(data?.draws ?? 0)} −${escapeHtml(data?.losses ?? 0)}</div></div>
-      <div class="kpi-card"><div class="kpi-label">Очки %</div><div class="kpi-value c-red" style="font-size:20px;">${escapeHtml(data?.score_pct ?? 0)}%</div></div>
-    </div>
-    <div id="opp-games-list">
-      ${games
+  const listHtml = games.length
+    ? games
         .map(
           (g) => `<div class="alert-item ${g.score_num === 0 ? "danger" : g.score_num === 1 ? "info" : "warn"}" style="margin-bottom:8px; display:flex; justify-content:space-between; align-items:center; gap:8px;">
             <div>
@@ -1873,8 +1931,16 @@ async function openOpponentDrawer(oppName) {
             ${g.url ? `<button class="btn" data-inspect-game="${escapeHtml(g.url)}">Разбор →</button>` : ""}
           </div>`
         )
-        .join("")}
+        .join("")
+    : `<div class="kpi-sub">Партий за выбранный период не найдено.</div>`;
+
+  body.innerHTML = `
+    <div class="grid-3" style="margin-bottom:14px;">
+      <div class="kpi-card"><div class="kpi-label">Партий</div><div class="kpi-value" style="font-size:20px;">${escapeHtml(data?.total ?? 0)}</div></div>
+      <div class="kpi-card"><div class="kpi-label">Счёт</div><div class="kpi-value" style="font-size:18px;">+${escapeHtml(data?.wins ?? 0)} =${escapeHtml(data?.draws ?? 0)} −${escapeHtml(data?.losses ?? 0)}</div></div>
+      <div class="kpi-card"><div class="kpi-label">Очки %</div><div class="kpi-value c-red" style="font-size:20px;">${escapeHtml(data?.score_pct ?? 0)}%</div></div>
     </div>
+    <div id="opp-games-list">${listHtml}</div>
   `;
 
   body.querySelectorAll("button[data-inspect-game]").forEach((btn) => {
@@ -1915,9 +1981,8 @@ function renderRecentGames(games, winKey) {
 }
 
 function renderReviewEvalChart(evals) {
-  if (!window.Chart) return;
   const ctx = document.getElementById("chart-review-eval");
-  if (!ctx) return;
+  if (!window.Chart || !ctx) return;
   const capped = (evals || []).map((v) => Math.max(-8, Math.min(8, Number(v) / 100)));
   const labels = capped.map((_, i) => i + 1);
   if (state.charts.revEval) {
@@ -1952,10 +2017,16 @@ function renderReviewEvalChart(evals) {
   });
 }
 
-function updateReviewEvalBar(evCp) {
+function updateReviewEvalBar(evCp, overridePct = null, overrideText = null) {
   const fillEl = document.getElementById("review-eval-fill");
   const badgeEl = document.getElementById("review-eval-badge");
   if (!fillEl || !badgeEl) return;
+  if (overridePct !== null && overrideText !== null) {
+    const pct = Math.max(0, Math.min(100, Number(overridePct)));
+    fillEl.style.height = `${Number.isFinite(pct) ? pct.toFixed(1) : 50}%`;
+    badgeEl.textContent = String(overrideText);
+    return;
+  }
   if (evCp !== null && evCp !== undefined && evCp !== "" && !Number.isNaN(Number(evCp))) {
     const num = Number(evCp);
     const clamped = Math.max(-2500, Math.min(2500, num));
@@ -1991,7 +2062,7 @@ function renderReviewPly(idx, animated = true) {
   clearOverlays(state.rev.board);
   state.rev.board?.setPosition(cur.fen, animated);
   if (cur.uci) {
-    const isBlunder = state.rev.blunders.some((b) => b.fen === cur.prevFen && b.played_uci === cur.uci);
+    const isBlunder = state.rev.blunders.some((b) => b.played_uci === cur.uci && sameFen(b.fen, cur.prevFen));
     drawArrow(state.rev.board, cur.uci, isBlunder ? ARROW_TYPE.danger : ARROW_TYPE.default);
   }
 
@@ -2006,20 +2077,24 @@ async function loadGameReviewDetails(gameUrl) {
   state.rev.sfSeq += 1;
   const gSeq = state.rev.gameSeq;
 
+  document.getElementById("review-title").textContent = "Загрузка партии...";
+  document.getElementById("review-blunders").innerHTML = `<div class="kpi-sub">Чтение PGN и зевков...</div>`;
+
   let rev;
   try {
     rev = await api().get_game_review(gameUrl);
   } catch (err) {
     if (gSeq !== state.rev.gameSeq) return;
+    document.getElementById("review-title").textContent = "Ошибка загрузки";
     document.getElementById("review-blunders").innerHTML =
       `<div class="alert-item danger">Ошибка загрузки партии: ${escapeHtml(err?.message || err)}</div>`;
     return;
   }
   if (gSeq !== state.rev.gameSeq) return;
 
-  const gInfo = rev.game || {};
+  const gInfo = rev?.game || {};
   state.rev.game = gInfo;
-  state.rev.blunders = (rev.blunders || []).map(normalizeTask);
+  state.rev.blunders = (rev?.blunders || []).map(normalizeTask);
 
   document.getElementById("review-title").textContent = `${gInfo.opponent || "Партия"} (${gInfo.my_score || "—"})`;
   document.getElementById("review-meta").textContent = `${gInfo.reason_label || ""} • ${gInfo.date_str || ""} • ACPL: ${gInfo.acpl ?? "—"}`;
@@ -2055,7 +2130,7 @@ async function loadGameReviewDetails(gameUrl) {
     .map((p, i) => {
       if (i === 0) return `<span class="move-chip" data-ply="0">Старт</span>`;
       const num = i % 2 === 1 ? `<span class="move-chip-num">${Math.ceil(i / 2)}.</span>` : "";
-      const isB = state.rev.blunders.some((b) => b.fen === p.prevFen && b.played_uci === p.uci);
+      const isB = state.rev.blunders.some((b) => b.played_uci === p.uci && sameFen(b.fen, p.prevFen));
       return `${num}<span class="move-chip ${isB ? "blunder" : ""}" data-ply="${i}">${escapeHtml(p.san)}</span>`;
     })
     .join("");
@@ -2084,7 +2159,7 @@ async function loadGameReviewDetails(gameUrl) {
       const b = state.rev.blunders[Number(btn.dataset.revJump)];
       if (!b || !b.fen) return;
       state.rev.sfSeq += 1;
-      const plyIdx = state.rev.plies.findIndex((p) => p.prevFen === b.fen);
+      const plyIdx = state.rev.plies.findIndex((p) => sameFen(p.prevFen, b.fen));
       if (plyIdx > 0) {
         state.rev.plyIdx = plyIdx - 1;
         updateReviewActiveChip(true);
@@ -2104,7 +2179,7 @@ async function loadGameReviewDetails(gameUrl) {
       const validList = state.rev.blunders.filter((x) => x.fen && x.best_uci);
       if (!validList.length) return;
       const targetIdx = validList.indexOf(target);
-      state.deck = validList;
+      state.deck = [...validList];
       state.deckFilterLabel = "Разбор партии";
       switchTab("trainer");
       renderDeckPills();
@@ -2169,15 +2244,23 @@ function bindEvents() {
   };
 
   // Тренажёр
-  document.getElementById("btn-mode-a").addEventListener("click", () => { state.trainerMode = "A"; loadTask(state.taskIdx); });
-  document.getElementById("btn-mode-b").addEventListener("click", () => { state.trainerMode = "B"; loadTask(state.taskIdx); });
+  document.getElementById("btn-mode-a").addEventListener("click", () => { state.trainerMode = "A"; updateTrainerModeButtons(); loadTask(state.taskIdx); });
+  document.getElementById("btn-mode-b").addEventListener("click", () => { state.trainerMode = "B"; updateTrainerModeButtons(); loadTask(state.taskIdx); });
   document.getElementById("btn-fresh-deck").addEventListener("click", loadFreshDeck);
   document.getElementById("btn-flip").addEventListener("click", () => {
     if (state.board) state.board.setOrientation(state.board.getOrientation() === COLOR.white ? COLOR.black : COLOR.white);
   });
   document.getElementById("btn-hint").addEventListener("click", () => {
-    const hintMove = state.expectedBestUci || state.deck[state.taskIdx]?.best_uci;
-    if (hintMove && state.board) state.board.addMarker(MARKER_TYPE.frame, hintMove.slice(0, 2));
+    const hintMove = state.expectedBestUci || (state.stepNum === 1 ? state.deck[state.taskIdx]?.best_uci : "");
+    if (hintMove && state.board) {
+      state.board.addMarker(MARKER_TYPE.frame, hintMove.slice(0, 2));
+    } else {
+      const fb = document.getElementById("trainer-feedback");
+      if (fb) {
+        fb.className = "alert-item info";
+        fb.textContent = "Для этого шага нет предрасчитанной подсказки — нажмите «⚙️ Stockfish».";
+      }
+    }
   });
   document.getElementById("btn-retry-task").addEventListener("click", () => {
     const task = state.deck[state.taskIdx];
@@ -2188,6 +2271,7 @@ function bindEvents() {
     }
     clearTimeout(state.replyTimeout);
     state.taskSeq += 1;
+    state.trainerSfSeq += 1;
     state.chess = createChess(state.currentFen);
     clearOverlays(state.board);
     state.board?.setPosition(state.currentFen, false);
@@ -2196,15 +2280,19 @@ function bindEvents() {
     document.getElementById("trainer-feedback").className = "alert-item info";
     document.getElementById("trainer-feedback").textContent = `Позиция на ходе №${state.stepNum} готова к повторному ходу.`;
   });
-  document.getElementById("btn-sf").addEventListener("click", async () => {
+  document.getElementById("btn-sf").addEventListener("click", async (e) => {
+    const btn = e.currentTarget;
     const seq = state.taskSeq;
+    state.trainerSfSeq += 1;
+    const sfSeq = state.trainerSfSeq;
     const fen = state.currentFen || state.deck[state.taskIdx]?.fen || START_FEN;
     const fb = document.getElementById("trainer-feedback");
+    btn.disabled = true;
     fb.className = "alert-item info";
     fb.textContent = "⚙️ Stockfish считает 3 линии (глубина 16)...";
     try {
       const res = await api().analyze_position(fen, 16);
-      if (seq !== state.taskSeq) return;
+      if (seq !== state.taskSeq || sfSeq !== state.trainerSfSeq || state.currentFen !== fen) return;
       if (res?.ok) {
         updateTrainerEval(res.eval_bar_pct, res.eval_text);
         fb.textContent = `Stockfish: ${res.best_san || res.best_uci} • Оценка: ${res.eval_text}`;
@@ -2216,9 +2304,11 @@ function bindEvents() {
         fb.textContent = `Ошибка Stockfish: ${res?.error || "неизвестно"}`;
       }
     } catch (err) {
-      if (seq !== state.taskSeq) return;
+      if (seq !== state.taskSeq || sfSeq !== state.trainerSfSeq) return;
       fb.className = "alert-item danger";
       fb.textContent = `Ошибка Stockfish: ${err?.message || err}`;
+    } finally {
+      btn.disabled = false;
     }
   });
   document.getElementById("btn-prev-task").addEventListener("click", () => loadTask(state.taskIdx - 1));
@@ -2233,8 +2323,7 @@ function bindEvents() {
       const status = btn.dataset.rate;
       const elapsed = Math.round(performance.now() - state.taskStartMs);
       t.status = status;
-      const dItem = state.dailyDeck.find((d) => d.fen === t.fen);
-      if (dItem) dItem.status = status;
+      syncDailyDeckStatus(t.fen, status);
       state.sessionDirty = true;
       try {
         await api().save_trainer_result(t.fen, t.best_uci, "A", status, null, elapsed);
@@ -2274,29 +2363,36 @@ function bindEvents() {
   document.getElementById("btn-rev-flip").addEventListener("click", () => {
     if (state.rev.board) state.rev.board.setOrientation(state.rev.board.getOrientation() === COLOR.white ? COLOR.black : COLOR.white);
   });
-  document.getElementById("btn-rev-sf").addEventListener("click", async () => {
+  document.getElementById("btn-rev-sf").addEventListener("click", async (e) => {
     const cur = state.rev.plies[state.rev.plyIdx];
     if (!cur?.fen) return;
+    const btn = e.currentTarget;
     state.rev.sfSeq += 1;
     const sfSeq = state.rev.sfSeq;
+    btn.disabled = true;
     try {
       const res = await api().analyze_position(cur.fen, 16);
       if (sfSeq !== state.rev.sfSeq) return;
       if (res?.ok) {
-        document.getElementById("review-eval-fill").style.height = `${res.eval_bar_pct}%`;
-        document.getElementById("review-eval-badge").textContent = res.eval_text;
+        updateReviewEvalBar(null, res.eval_bar_pct, res.eval_text);
         clearOverlays(state.rev.board);
         drawArrow(state.rev.board, res.best_uci, ARROW_TYPE.default);
         renderSfLines("review-sf-lines", res.lines || [], state.rev.board);
       }
-    } catch (_) {}
+    } catch (_) {
+    } finally {
+      btn.disabled = false;
+    }
   });
 
   document.getElementById("drawer-close").addEventListener("click", closeDrawer);
   document.getElementById("drawer-backdrop").addEventListener("click", closeDrawer);
 
+  window.addEventListener("resize", () => resizeChartsForTab(state.activeTab));
+
   document.addEventListener("keydown", (e) => {
-    if (["INPUT", "SELECT", "TEXTAREA"].includes(document.activeElement.tagName)) return;
+    const tag = document.activeElement?.tagName;
+    if (["INPUT", "SELECT", "TEXTAREA"].includes(tag) || e.ctrlKey || e.metaKey || e.altKey) return;
     if (e.code === "Space" && state.activeTab === "trainer") {
       e.preventDefault();
       loadTask(state.taskIdx + 1);

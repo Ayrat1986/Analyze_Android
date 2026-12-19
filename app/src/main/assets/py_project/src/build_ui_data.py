@@ -1,9 +1,11 @@
 # File: app/src/main/assets/py_project/src/build_ui_data.py
-# Version: v30.4
-# Date: 2026-12-17
+# Version: v30.6
+# Date: 2026-12-19
 
 import json
+import logging
 import math
+import os
 import re
 import sqlite3
 import statistics
@@ -17,8 +19,11 @@ try:
 except ImportError:
     export_all = None  # type: ignore
 
-PLAYER_USERNAME = "ayrat_1986"
-SESSION_GAP_SEC = 1800  # 30 минут между партиями = единая сессия (v30.1)
+logger = logging.getLogger(__name__)
+
+SCHEMA_VERSION = 1
+DEFAULT_PLAYER_USERNAME = "ayrat_1986"
+SESSION_GAP_SEC = 1800  # 30 минут между партиями = единая сессия
 
 WINDOWS_DAYS: dict[str, int | None] = {
     "1d": 1,
@@ -32,15 +37,44 @@ WINDOWS_DAYS: dict[str, int | None] = {
 # Эталон из analysis/dashboard_db.py (v28.1)
 _HUNTER_SCALE = 7.8 / 28.0
 _SAN_TOKEN_RE = re.compile(
-    r"^(?:O-O-O|O-O|[KQRBN]?[a-h]?[1-8]?x?[a-h][1-8](?:=[QRBN])?[+#]?)$"
+    r"^(?:O-O-O|O-O|[KQRBN]?[a-h]?[1-8]?x?[a-h][1-8](?:=[QRBN])?)[+#]?$"
 )
+_PGN_TC_RE = re.compile(r'\[TimeControl\s+"(\d+)(?:\+(\d+))?"\]')
 _SQLITE_IN_CHUNK = 900
 
 
-def _connect(db_path: Path) -> sqlite3.Connection:
-    conn = sqlite3.connect(str(db_path), timeout=15.0)
+def _load_player_username(db_path: Path | None = None) -> str:
+    env_name = os.environ.get("CHESS_ANALYTICS_USERNAME", "").strip()
+    if env_name:
+        return env_name
+    candidates: list[Path] = []
+    if db_path is not None:
+        candidates.append(db_path.parent / "config.json")
+    candidates.append(Path(__file__).resolve().parent.parent / "data" / "config.json")
+    for cfg_path in candidates:
+        try:
+            if cfg_path.is_file():
+                data = json.loads(cfg_path.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    for key in ("username", "player_username", "lichess_username", "chess_username"):
+                        val = str(data.get(key) or "").strip()
+                        if val:
+                            return val
+        except Exception as exc:
+            logger.debug("Не удалось прочитать %s: %s", cfg_path, exc)
+    return DEFAULT_PLAYER_USERNAME
+
+
+def _connect(db_path: Path, readonly: bool = False) -> sqlite3.Connection:
+    if readonly:
+        if not db_path.is_file():
+            raise FileNotFoundError(f"База данных не найдена: {db_path}")
+        conn = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True, timeout=15.0)
+    else:
+        conn = sqlite3.connect(str(db_path), timeout=15.0)
+        conn.execute("PRAGMA journal_mode=WAL;")
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA busy_timeout=15000;")
     return conn
 
 
@@ -55,21 +89,29 @@ def _pick_col(cols: set[str], candidates: list[str], default: str = "NULL") -> s
     return default
 
 
-def _classify_blade(combr: float) -> str:
-    if combr >= 2650:
+def _fen_board_key(fen: str) -> str:
+    parts = str(fen or "").strip().split()
+    return " ".join(parts[:4]) if len(parts) >= 4 else str(fen or "").strip()
+
+
+def _classify_blade(combr: int | float | None) -> str:
+    if combr is None:
+        return "⚪ Мало данных"
+    val = round(combr)
+    if val >= 2650:
         return "🗡️ Острый Клинок"
-    if combr >= 2550:
+    if val >= 2550:
         return "⚔️ Боевой Клинок"
-    if combr >= 2450:
+    if val >= 2450:
         return "🪵 Тупеющий Клинок"
-    if combr >= 2300:
+    if val >= 2300:
         return "🧱 Тупой Клинок"
     return "💀 Сломанный Клинок"
 
 
-def _percentile(sorted_vals: list[float], q: float) -> float:
+def _percentile(sorted_vals: list[float], q: float) -> float | None:
     if not sorted_vals:
-        return 0.0
+        return None
     pos = (len(sorted_vals) - 1) * q
     lo = math.floor(pos)
     hi = math.ceil(pos)
@@ -82,7 +124,45 @@ def _format_freeze_display(max_freeze: float, max_excess: float) -> str:
     return f"{max_freeze} с (сверх мед. {max_excess} с)"
 
 
-def _extract_move_times(clocks_raw: Any, is_white: bool, base_sec: float = 60.0) -> list[float]:
+def _parse_time_control(tc_raw: Any, pgn_raw: Any) -> tuple[float, float]:
+    """Возвращает (base_sec, inc_sec) с приоритетом заголовка [TimeControl] в PGN."""
+    if isinstance(pgn_raw, str) and pgn_raw:
+        m = _PGN_TC_RE.search(pgn_raw)
+        if m:
+            base_val = float(m.group(1))
+            inc_val = float(m.group(2)) if m.group(2) is not None else 0.0
+            if base_val > 0:
+                return base_val, max(0.0, inc_val)
+
+    if tc_raw is not None:
+        s = str(tc_raw).strip()
+        # Заочные партии формата "1/86400"
+        if "/" in s:
+            parts = s.split("/", 1)
+            if parts[1].isdigit() and int(parts[1]) > 0:
+                return float(parts[1]), 0.0
+        m = re.fullmatch(r"(\d+)\+(\d+)", s)
+        if m:
+            base_n = int(m.group(1))
+            inc_n = int(m.group(2))
+            if base_n > 0:
+                # Короткая запись с "+" ("1+0", "3+2", "5+0", "15+10") -> минуты, если <= 30
+                base_sec = float(base_n * 60) if base_n <= 30 else float(base_n)
+                return base_sec, float(max(0, inc_n))
+        if s.isdigit() and int(s) > 0:
+            base_n = int(s)
+            # Без "+": 1..10 -> минуты, иначе секунды (Chess.com "60", "180")
+            return (float(base_n * 60) if base_n <= 10 else float(base_n)), 0.0
+
+    return 60.0, 0.0
+
+
+def _extract_move_times(
+    clocks_raw: Any,
+    is_white: bool,
+    base_sec: float = 60.0,
+    inc_sec: float = 0.0,
+) -> list[float]:
     if not clocks_raw:
         return []
     try:
@@ -93,13 +173,19 @@ def _extract_move_times(clocks_raw: Any, is_white: bool, base_sec: float = 60.0)
         return []
     start_idx = 0 if is_white else 1
     times: list[float] = []
-    prev_clock = base_sec
+    prev_clock: float | None = base_sec
     for idx in range(start_idx, len(clocks), 2):
         try:
             cur = float(clocks[idx])
         except (TypeError, ValueError):
+            prev_clock = None
             continue
-        times.append(max(0.0, prev_clock - cur))
+        if prev_clock is None:
+            # После пропуска битого значения синхронизируем prev_clock, не искажая следующий ход
+            prev_clock = cur
+            continue
+        available = prev_clock + (inc_sec if times else 0.0)
+        times.append(max(0.0, available - cur))
         prev_clock = cur
     return times
 
@@ -141,6 +227,8 @@ def _fetch_blunders_by_game(
     if not b_cols or not g_urls:
         return {}
     b_url_col = _pick_col(b_cols, ["game_url", "url"])
+    if b_url_col == "NULL":
+        return {}
     ply_col = _pick_col(b_cols, ["move_num", "ply", "move_number"], "0")
     tag_col = _pick_col(b_cols, ["pattern_tag", "tag"], "'blunder'")
     berserk_col = "COALESCE(is_berserk, 0)" if "is_berserk" in b_cols else "0"
@@ -179,7 +267,7 @@ def _compute_subset_metrics(
             "acpl_band": {},
             "middlegame": {},
             "psychology": {},
-            "avg_move_time": 0.0,
+            "avg_move_time": None,
             "timeout_count": 0,
             "timeout_plus3_count": 0,
             "timeout_pct": 0.0,
@@ -189,8 +277,7 @@ def _compute_subset_metrics(
     ratings = [g["my_rating"] for g in subset]
     opps = [g["opp_rating"] for g in subset]
     scores = [g["score"] for g in subset]
-    acpls_all = [g["acpl"] for g in subset if g["acpl"] is not None]
-    acpls_pos = sorted(a for a in acpls_all if a > 0)
+    acpls_pos = sorted(g["acpl"] for g in subset if g["acpl"] is not None and g["acpl"] > 0)
 
     home_rating = round(sum(ratings) / n_games)
     avg_opp = sum(opps) / n_games
@@ -200,34 +287,38 @@ def _compute_subset_metrics(
     p10 = _percentile(acpls_pos, 0.10)
     p50 = _percentile(acpls_pos, 0.50)
     p90 = _percentile(acpls_pos, 0.90)
-    avg_acpl_raw = (sum(acpls_all) / len(acpls_all)) if acpls_all else 57.7
-    avg_acpl = round(avg_acpl_raw, 1)
-    std_acpl = round(statistics.pstdev(acpls_pos), 1) if len(acpls_pos) > 1 else 0.0
+    avg_acpl_raw = (sum(acpls_pos) / len(acpls_pos)) if acpls_pos else None
+    avg_acpl = round(avg_acpl_raw, 1) if avg_acpl_raw is not None else None
+    std_acpl = (
+        round(statistics.pstdev(acpls_pos), 1)
+        if len(acpls_pos) > 1
+        else (0.0 if len(acpls_pos) == 1 else None)
+    )
 
     plus3_games = [g for g in subset if g["had_plus3"]]
     sliv_plus3 = [g for g in plus3_games if g["score"] == 0.0]
-    sliv_plus3_pct_raw = (100.0 * len(sliv_plus3) / len(plus3_games)) if plus3_games else 34.8
-    sliv_plus3_pct = round(sliv_plus3_pct_raw, 1)
+    sliv_plus3_pct_raw = (100.0 * len(sliv_plus3) / len(plus3_games)) if plus3_games else None
+    sliv_plus3_pct = round(sliv_plus3_pct_raw, 1) if sliv_plus3_pct_raw is not None else None
 
     subset_timeouts = sum(1 for g in subset if g["is_timeout_loss"])
     subset_timeouts_plus3 = sum(1 for g in subset if g["is_timeout_loss"] and g["had_plus3"])
     subset_timeout_pct = round(100.0 * subset_timeouts / n_games, 1)
 
     all_t = [t for g in subset for t in g["move_times"]]
-    avg_t_raw = (sum(all_t) / len(all_t)) if all_t else 1.16
-    avg_t = round(avg_t_raw, 2)
+    avg_t_raw = (sum(all_t) / len(all_t)) if all_t else None
+    avg_t = round(avg_t_raw, 2) if avg_t_raw is not None else None
 
     aggr_vals = [g["aggr_pct"] for g in subset if g["aggr_pct"] is not None]
     if aggr_vals:
         aggr_scores = [v * _HUNTER_SCALE for v in aggr_vals]
-        # Совпадает с calc_aggr_score_from_pgn (dashboard_db.py): округление только итога до 2 знаков
-        hunter_index = round(statistics.mean(aggr_scores), 2)
-        hunter_pct = round(100.0 * sum(1 for a in aggr_scores if a > 8.0) / len(aggr_scores))
+        hunter_index_raw: float | None = statistics.mean(aggr_scores)
+        hunter_index: float | None = round(hunter_index_raw, 2)
+        hunter_pct: int | None = round(100.0 * sum(1 for a in aggr_scores if a > 8.0) / len(aggr_scores))
     else:
-        hunter_index = 7.8
-        hunter_pct = 36
+        hunter_index_raw = None
+        hunter_index = None
+        hunter_pct = None
 
-    # Фазы и походный разбор миттельшпиля (Час X)
     phase_times: dict[str, list[float]] = {"opening": [], "middlegame": [], "endgame": []}
     step_times: dict[str, list[float]] = {"11-15": [], "16-20": [], "21-25": [], "26-30": []}
     for g in subset:
@@ -250,7 +341,6 @@ def _compute_subset_metrics(
     pattern_counts: dict[str, int] = {}
     bucket_blunders: dict[str, int] = {"11-15": 0, "16-20": 0, "21-25": 0, "26-30": 0}
     first_blunder_moves: list[int] = []
-    cascade_pct_raw = 69.3
     all_moves_by_game: dict[Any, list[int]] = {}
     cascade_moves_by_game: dict[Any, list[int]] = {}
 
@@ -270,11 +360,8 @@ def _compute_subset_metrics(
                     bucket_blunders["21-25"] += 1
                 elif 26 <= m_no <= 30:
                     bucket_blunders["26-30"] += 1
-            # Как в dashboard_kpis.py: каскад считается строго по не-берсерк партиям (is_berserk = 0)
-            if not is_berserk:
-                cascade_moves_by_game.setdefault(g_url, [])
-                if m_no > 0:
-                    cascade_moves_by_game[g_url].append(m_no)
+                if not is_berserk:
+                    cascade_moves_by_game.setdefault(g_url, []).append(m_no)
 
     for moves_list in all_moves_by_game.values():
         first_blunder_moves.append(min(moves_list))
@@ -285,30 +372,50 @@ def _compute_subset_metrics(
             moves_sorted = sorted(moves_list)
             if any(moves_sorted[i + 1] - moves_sorted[i] <= 5 for i in range(len(moves_sorted) - 1)):
                 casc_games += 1
-        cascade_pct_raw = 100.0 * casc_games / len(cascade_moves_by_game)
-    cascade_pct = round(cascade_pct_raw, 1)
+        cascade_pct_raw: float | None = 100.0 * casc_games / len(cascade_moves_by_game)
+        cascade_pct: float | None = round(cascade_pct_raw, 1)
+    elif acpls_pos:
+        # В окне есть проанализированные партии, но зевков не было
+        cascade_pct_raw = 0.0
+        cascade_pct = 0.0
+    else:
+        cascade_pct_raw = None
+        cascade_pct = None
 
-    # Расчёт 4 контуров и CombR от сырых float (без промежуточного округления)
-    game_r_raw = 3200.0 - 11.5 * avg_acpl_raw
-    speed_r_raw = 3200.0 - 575.0 * avg_t_raw
-    aggr_r_raw = 3200.0 - 255.0 * max(0.0, 10.0 - hunter_index)
-    state_r_raw = 3200.0 - (14.7 * sliv_plus3_pct_raw + 2.25 * cascade_pct_raw)
-    combr_raw = 0.25 * (game_r_raw + speed_r_raw + aggr_r_raw + state_r_raw)
+    game_r_raw = max(0.0, 3200.0 - 11.5 * avg_acpl_raw) if avg_acpl_raw is not None else None
+    speed_r_raw = max(0.0, 3200.0 - 575.0 * avg_t_raw) if avg_t_raw is not None else None
+    aggr_r_raw = (
+        max(0.0, 3200.0 - 255.0 * max(0.0, 10.0 - hunter_index_raw))
+        if hunter_index_raw is not None
+        else None
+    )
+    state_r_raw = (
+        max(0.0, 3200.0 - (14.7 * sliv_plus3_pct_raw + 2.25 * cascade_pct_raw))
+        if (sliv_plus3_pct_raw is not None and cascade_pct_raw is not None)
+        else None
+    )
 
-    game_r = round(game_r_raw)
-    speed_r = round(speed_r_raw)
-    aggr_r = round(aggr_r_raw)
-    state_r = round(state_r_raw)
-    combr = round(combr_raw)
+    if all(v is not None for v in (game_r_raw, speed_r_raw, aggr_r_raw, state_r_raw)):
+        combr_raw: float | None = 0.25 * (
+            float(game_r_raw) + float(speed_r_raw) + float(aggr_r_raw) + float(state_r_raw)  # type: ignore[arg-type]
+        )
+    else:
+        combr_raw = None
+
+    game_r = round(game_r_raw) if game_r_raw is not None else None
+    speed_r = round(speed_r_raw) if speed_r_raw is not None else None
+    aggr_r = round(aggr_r_raw) if aggr_r_raw is not None else None
+    state_r = round(state_r_raw) if state_r_raw is not None else None
+    combr = round(combr_raw) if combr_raw is not None else None
 
     bucket_summary = {
         k: {
-            "avg_time": round(sum(step_times[k]) / len(step_times[k]), 2) if step_times[k] else 0.0,
+            "avg_time": round(sum(step_times[k]) / len(step_times[k]), 2) if step_times[k] else None,
             "blunders": bucket_blunders[k],
         }
         for k in ("11-15", "16-20", "21-25", "26-30")
     }
-    first_blunder_med = int(statistics.median(first_blunder_moves)) if first_blunder_moves else 18
+    first_blunder_med = round(statistics.median(first_blunder_moves)) if first_blunder_moves else None
 
     return {
         "n_games": n_games,
@@ -320,25 +427,23 @@ def _compute_subset_metrics(
             "win_pct": round(100.0 * win_rate, 1),
             "acpl_avg": avg_acpl,
             "acpl_median": p50,
-            "delta": combr - home_rating,
-            "blade": _classify_blade(combr_raw),
+            "delta": (combr - home_rating) if combr is not None else None,
+            "blade": _classify_blade(combr),
         },
         "contours": {
             "game_r": game_r,
             "speed_r": speed_r,
             "aggr_r": aggr_r,
             "state_r": state_r,
-            "d_gs": game_r - speed_r,
-            "d_as": aggr_r - state_r,
+            "d_gs": (game_r - speed_r) if (game_r is not None and speed_r is not None) else None,
+            "d_as": (aggr_r - state_r) if (aggr_r is not None and state_r is not None) else None,
             "hunter_index": hunter_index,
             "hunter_pct": hunter_pct,
         },
         "acpl_band": {"p10": p10, "p50": p50, "p90": p90, "std": std_acpl},
         "middlegame": {
             "buckets": bucket_summary,
-            "phases": {
-                k: round(sum(v) / len(v), 2) if v else 0.0 for k, v in phase_times.items()
-            },
+            "phases": {k: round(sum(v) / len(v), 2) if v else None for k, v in phase_times.items()},
             "first_blunder_median_move": first_blunder_med,
             "sliv_plus3_pct": sliv_plus3_pct,
         },
@@ -387,13 +492,12 @@ def _compute_session_summary(rows_desc: list[dict[str, Any]], now_ts: int) -> di
     is_active = (now_ts - last_ts) < SESSION_GAP_SEC
     n_sess = len(session_games)
 
-    lag_delays = [g["lag_delay"] for g in session_games if g["has_lag"]]
-    lag_count = len(lag_delays)
-    avg_lag = round(sum(lag_delays) / lag_count, 1) if lag_count else 0.0
-    avg_lag_all = round(sum(lag_delays) / n_sess, 1) if n_sess else 0.0
+    measured_delays = [g["lag_delay"] for g in session_games if g["has_lag"] and g["lag_delay"] > 0]
+    lag_count = sum(1 for g in session_games if g["has_lag"])
+    avg_lag = round(sum(measured_delays) / len(measured_delays), 1) if measured_delays else 0.0
+    avg_lag_all = round(sum(measured_delays) / n_sess, 1) if n_sess else 0.0
 
-    # Полное время хода и превышение над медианой берутся из одной и той же пиковой партии
-    peak_game = max(session_games, key=lambda g: g["max_move_t"], default=None)
+    peak_game = max(session_games, key=lambda g: g["max_move_excess"], default=None)
     max_freeze = round(peak_game["max_move_t"], 1) if peak_game else 0.0
     max_freeze_excess = round(peak_game["max_move_excess"], 1) if peak_game else 0.0
     max_excess_any = round(max((g["max_move_excess"] for g in session_games), default=0.0), 1)
@@ -403,18 +507,15 @@ def _compute_session_summary(rows_desc: list[dict[str, Any]], now_ts: int) -> di
     timeouts = sum(1 for g in session_games if g["is_timeout_loss"])
     timeouts_plus3 = sum(1 for g in session_games if g["is_timeout_loss"] and g["had_plus3"])
 
-    if avg_lag >= 5.5 or max_freeze >= 4.5 or last5_lags >= 3:
+    lag_label = f"ср. {avg_lag} с • " if measured_delays else ""
+    if avg_lag >= 5.5 or max_excess_any >= 4.5 or last5_lags >= 3:
         status = "red"
-        status_text = (
-            f"🔴 СТОП-ИГРА: критический лаг — ср. {avg_lag} с • пик {max_freeze_display} "
-            f"— закрой игру или смени сеть!"
-        )
-    elif avg_lag >= 3.5 or max_freeze >= 3.0 or last5_lags >= 2:
+        advice = " — закрой игру или смени сеть!" if is_active else " — сессия завершена с высоким лагом."
+        status_text = f"🔴 СТОП-ИГРА: критический лаг — {lag_label}пик {max_freeze_display}{advice}"
+    elif avg_lag >= 3.5 or max_excess_any >= 3.0 or last5_lags >= 2:
         status = "yellow"
-        status_text = (
-            f"🟡 ОСТОРОЖНО: нестабильная сеть — ср. {avg_lag} с • пик {max_freeze_display} "
-            f"— убери премувы на чужой половине."
-        )
+        advice = " — убери премувы на чужой половине." if is_active else " — в последней сессии были паузы/лаги."
+        status_text = f"🟡 ОСТОРОЖНО: нестабильная сеть — {lag_label}пик {max_freeze_display}{advice}"
     else:
         status = "green"
         status_text = f"🟢 НОРМА: сеть стабильна — ср. лаг {avg_lag} с • пик {max_freeze_display}."
@@ -438,20 +539,74 @@ def _compute_session_summary(rows_desc: list[dict[str, Any]], now_ts: int) -> di
     }
 
 
-def _compute_window_stats(conn: sqlite3.Connection, days: int | None, now_ts: int) -> dict[str, Any]:
+def _build_window_alerts(
+    clean_stats: dict[str, Any],
+    time_block: dict[str, Any],
+    clean_is_fallback: bool,
+    n_all: int,
+) -> list[dict[str, str]]:
+    alerts: list[dict[str, str]] = []
+    if n_all == 0:
+        return alerts
+    if clean_is_fallback:
+        alerts.append({
+            "level": "warn",
+            "text": (
+                f"В окне нет чистых партий без лага ({time_block.get('lag_games', 0)} из {n_all} с лагом) "
+                "— срез построен по всем партиям."
+            ),
+        })
+    to_plus3 = int(time_block.get("timeout_plus3_count") or 0)
+    if to_plus3 > 0:
+        alerts.append({
+            "level": "danger",
+            "text": f"Флагов с выигранным перевесом (+3.0 и выше): {to_plus3}. Упрощай позицию и держи темп.",
+        })
+    sliv = clean_stats.get("middlegame", {}).get("sliv_plus3_pct")
+    if sliv is not None and sliv >= 35.0:
+        alerts.append({"level": "warn", "text": f"Высокий слив перевеса +3.0: {sliv}%."})
+    casc = clean_stats.get("psychology", {}).get("cascade_pct")
+    if casc is not None and casc >= 60.0:
+        alerts.append({
+            "level": "warn",
+            "text": f"Каскад ошибок (≤5 ходов после зевка): {casc}% — делай паузу 3 секунды после ошибки.",
+        })
+    if (
+        int(time_block.get("lag_games") or 0) >= 2
+        and time_block.get("win_no_lag_pct") is not None
+        and time_block.get("win_lag_pct") is not None
+        and float(time_block["win_no_lag_pct"]) - float(time_block["win_lag_pct"]) >= 15.0
+    ):
+        alerts.append({
+            "level": "info",
+            "text": (
+                f"Просадка очков на лагах: {time_block['win_no_lag_pct']}% без лага "
+                f"против {time_block['win_lag_pct']}% с лагом."
+            ),
+        })
+    return alerts
+
+
+def _load_enriched_games(
+    conn: sqlite3.Connection,
+    max_days: int | None,
+    now_ts: int,
+    player_username: str,
+) -> tuple[list[dict[str, Any]], dict[Any, list[tuple[int, str, int]]]]:
     g_cols = _table_cols(conn, "games")
     b_cols = _table_cols(conn, "blunders")
 
     ts_col = _pick_col(g_cols, ["end_time", "played_at", "timestamp", "created_at"])
     rating_col = _pick_col(g_cols, ["my_rating", "rating"], "2500")
     opp_col = _pick_col(g_cols, ["opp_rating", "opponent_rating"], "2500")
-    acpl_col = _pick_col(g_cols, ["acpl", "my_acpl"], "55")
+    acpl_col = _pick_col(g_cols, ["acpl", "my_acpl"], "NULL")
     term_col = _pick_col(g_cols, ["reason", "termination", "end_reason"], "''")
     url_col = _pick_col(g_cols, ["url", "game_url", "id"], "rowid")
     adv_col = _pick_col(g_cols, ["max_eval_advantage"], "0")
     clocks_col = _pick_col(g_cols, ["clocks"], "NULL")
     pgn_col = _pick_col(g_cols, ["pgn"], "NULL")
     white_col = _pick_col(g_cols, ["white"], "''")
+    tc_col = _pick_col(g_cols, ["time_control"], "NULL")
 
     score_expr = (
         "CASE WHEN won = 1 THEN 1.0 WHEN draw = 1 THEN 0.5 ELSE 0.0 END"
@@ -463,46 +618,31 @@ def _compute_window_stats(conn: sqlite3.Connection, days: int | None, now_ts: in
 
     where_sql = f"1=1 {cheater_filter}"
     params: list[Any] = []
-    if days is not None and ts_col != "NULL":
+    if max_days is not None and ts_col != "NULL":
         where_sql += f" AND {ts_col} >= ?"
-        params.append(now_ts - days * 86400)
+        params.append(now_ts - max_days * 86400)
 
     raw_rows = conn.execute(
         f"""
         SELECT {url_col} AS game_url, {rating_col} AS my_rating, {opp_col} AS opp_rating,
                {score_expr} AS score, {acpl_col} AS acpl, {term_col} AS termination,
                {ts_col} AS ts, {adv_col} AS max_adv, {clocks_col} AS clocks,
-               {pgn_col} AS pgn, {white_col} AS white, {lag_col} AS db_is_lag
+               {pgn_col} AS pgn, {white_col} AS white, {tc_col} AS time_control,
+               {lag_col} AS db_is_lag
         FROM games WHERE {where_sql} ORDER BY {ts_col} ASC
         """,
         params,
     ).fetchall()
 
-    if not raw_rows:
-        return {
-            "n_games": 0,
-            "n_games_clean": 0,
-            "n_games_all": 0,
-            "n_games_lag": 0,
-            "clean_is_fallback": False,
-            "kpi": {},
-            "contours": {},
-            "acpl_band": {},
-            "middlegame": {},
-            "psychology": {},
-            "clean": {},
-            "all": {},
-            "time": {},
-            "session": {},
-        }
-
+    player_low = player_username.strip().lower()
     enriched: list[dict[str, Any]] = []
     for r in raw_rows:
         score = float(r["score"] if r["score"] is not None else 0.5)
         term_str = str(r["termination"] or "").lower()
         is_timeout_loss = score == 0.0 and ("просроч" in term_str or "timeout" in term_str)
-        is_white = str(r["white"] or "").strip().lower() == PLAYER_USERNAME
-        m_times = _extract_move_times(r["clocks"], is_white)
+        is_white = str(r["white"] or "").strip().lower() == player_low
+        base_sec, inc_sec = _parse_time_control(r["time_control"], r["pgn"])
+        m_times = _extract_move_times(r["clocks"], is_white, base_sec=base_sec, inc_sec=inc_sec)
         has_lag, lag_delay, max_move_t, max_move_excess = _analyze_game_lags(m_times, bool(r["db_is_lag"]))
         enriched.append({
             "game_url": r["game_url"],
@@ -521,15 +661,61 @@ def _compute_window_stats(conn: sqlite3.Connection, days: int | None, now_ts: in
             "aggr_pct": _extract_aggr_pct(r["pgn"], is_white),
         })
 
+    g_urls_all = [g["game_url"] for g in enriched if g["game_url"] is not None]
+    blunders_by_game_all = _fetch_blunders_by_game(conn, g_urls_all, b_cols)
+    return enriched, blunders_by_game_all
+
+
+def _build_window_payload(
+    enriched: list[dict[str, Any]],
+    blunders_by_game_all: dict[Any, list[tuple[int, str, int]]],
+    now_ts: int,
+    player_username: str,
+) -> dict[str, Any]:
+    if not enriched:
+        empty_subset = _compute_subset_metrics([], 0, {})
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "player_username": player_username,
+            "alerts": [],
+            "n_games": 0,
+            "n_games_clean": 0,
+            "n_games_all": 0,
+            "n_games_lag": 0,
+            "clean_is_fallback": False,
+            "kpi": {},
+            "contours": {},
+            "acpl_band": {},
+            "middlegame": {},
+            "psychology": {},
+            "clean": empty_subset,
+            "all": empty_subset,
+            "time": {
+                "timeout_count": 0,
+                "timeout_plus3_count": 0,
+                "timeout_pct": 0.0,
+                "avg_move_time": None,
+                "avg_move_time_all": None,
+                "lag_games": 0,
+                "lag_pct": 0.0,
+                "win_no_lag_pct": None,
+                "win_lag_pct": None,
+                "avg_lag_sec": 0.0,
+                "avg_lag_all_sec": 0.0,
+                "max_freeze_sec": 0.0,
+                "max_freeze_excess_sec": 0.0,
+                "max_freeze_excess_any_sec": 0.0,
+                "max_freeze_display": _format_freeze_display(0.0, 0.0),
+            },
+            "session": _compute_session_summary([], now_ts),
+        }
+
     non_lag_games = [g for g in enriched if not g["has_lag"]]
     lag_games = [g for g in enriched if g["has_lag"]]
     clean_is_fallback = len(non_lag_games) == 0
     clean_games = non_lag_games or enriched
 
     cur_rating = enriched[-1]["my_rating"]
-    g_urls_all = [g["game_url"] for g in enriched if g["game_url"] is not None]
-    blunders_by_game_all = _fetch_blunders_by_game(conn, g_urls_all, b_cols)
-
     clean_stats = _compute_subset_metrics(clean_games, cur_rating, blunders_by_game_all)
     all_stats = _compute_subset_metrics(enriched, cur_rating, blunders_by_game_all)
 
@@ -537,14 +723,35 @@ def _compute_window_stats(conn: sqlite3.Connection, days: int | None, now_ts: in
     timeouts_plus3 = sum(1 for g in enriched if g["is_timeout_loss"] and g["had_plus3"])
     timeout_pct = round(100.0 * timeouts_all / len(enriched), 1)
 
-    win_peak_game = max(enriched, key=lambda g: g["max_move_t"], default=None)
+    win_peak_game = max(enriched, key=lambda g: g["max_move_excess"], default=None)
     win_max_freeze = round(win_peak_game["max_move_t"], 1) if win_peak_game else 0.0
     win_max_freeze_excess = round(win_peak_game["max_move_excess"], 1) if win_peak_game else 0.0
     win_max_excess_any = round(max((g["max_move_excess"] for g in enriched), default=0.0), 1)
     win_max_freeze_display = _format_freeze_display(win_max_freeze, win_max_freeze_excess)
 
+    measured_delays = [g["lag_delay"] for g in lag_games if g["lag_delay"] > 0]
+    time_block = {
+        "timeout_count": timeouts_all,
+        "timeout_plus3_count": timeouts_plus3,
+        "timeout_pct": timeout_pct,
+        "avg_move_time": clean_stats["avg_move_time"],
+        "avg_move_time_all": all_stats["avg_move_time"],
+        "lag_games": len(lag_games),
+        "lag_pct": round(100.0 * len(lag_games) / len(enriched), 1),
+        "win_no_lag_pct": round(100.0 * sum(g["score"] for g in non_lag_games) / len(non_lag_games), 1) if non_lag_games else None,
+        "win_lag_pct": round(100.0 * sum(g["score"] for g in lag_games) / len(lag_games), 1) if lag_games else None,
+        "avg_lag_sec": round(sum(measured_delays) / len(measured_delays), 1) if measured_delays else 0.0,
+        "avg_lag_all_sec": round(sum(measured_delays) / len(enriched), 1),
+        "max_freeze_sec": win_max_freeze,
+        "max_freeze_excess_sec": win_max_freeze_excess,
+        "max_freeze_excess_any_sec": win_max_excess_any,
+        "max_freeze_display": win_max_freeze_display,
+    }
+
     return {
-        # Верхний уровень сохранён для обратной совместимости с текущим app.js (чистые партии без лагов)
+        "schema_version": SCHEMA_VERSION,
+        "player_username": player_username,
+        "alerts": _build_window_alerts(clean_stats, time_block, clean_is_fallback, len(enriched)),
         "n_games": clean_stats["n_games"],
         "n_games_clean": len(non_lag_games),
         "n_games_all": len(enriched),
@@ -555,32 +762,16 @@ def _compute_window_stats(conn: sqlite3.Connection, days: int | None, now_ts: in
         "acpl_band": clean_stats["acpl_band"],
         "middlegame": clean_stats["middlegame"],
         "psychology": clean_stats["psychology"],
-        # Явные оба среза: без лагов и все партии окна (как в Индексе)
         "clean": clean_stats,
         "all": all_stats,
-        "time": {
-            "timeout_count": timeouts_all,
-            "timeout_plus3_count": timeouts_plus3,
-            "timeout_pct": timeout_pct,
-            "avg_move_time": clean_stats["avg_move_time"],
-            "avg_move_time_all": all_stats["avg_move_time"],
-            "lag_games": len(lag_games),
-            "lag_pct": round(100.0 * len(lag_games) / len(enriched), 1),
-            "win_no_lag_pct": round(100.0 * sum(g["score"] for g in non_lag_games) / len(non_lag_games), 1) if non_lag_games else 0.0,
-            "win_lag_pct": round(100.0 * sum(g["score"] for g in lag_games) / len(lag_games), 1) if lag_games else 0.0,
-            "avg_lag_sec": round(sum(g["lag_delay"] for g in lag_games) / len(lag_games), 1) if lag_games else 0.0,
-            "avg_lag_all_sec": round(sum(g["lag_delay"] for g in lag_games) / len(enriched), 1),
-            "max_freeze_sec": win_max_freeze,
-            "max_freeze_excess_sec": win_max_freeze_excess,
-            "max_freeze_excess_any_sec": win_max_excess_any,
-            "max_freeze_display": win_max_freeze_display,
-        },
+        "time": time_block,
         "session": _compute_session_summary(list(reversed(enriched)), now_ts),
     }
 
 
 def _build_deck(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     b_cols = _table_cols(conn, "blunders")
+    g_cols = _table_cols(conn, "games")
     if not b_cols:
         return []
     fen_col = _pick_col(b_cols, ["fen_before", "fen"])
@@ -589,47 +780,66 @@ def _build_deck(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     if "NULL" in (fen_col, played_col, best_col):
         return []
 
-    solved_fens: set[str] = set()
-    if _table_cols(conn, "trainer_progress"):
-        for r in conn.execute("SELECT fen FROM trainer_progress WHERE status IN ('solved', 'understood', 'archived')").fetchall():
+    solved_keys: set[str] = set()
+    tp_cols = _table_cols(conn, "trainer_progress")
+    if tp_cols and "fen" in tp_cols and "status" in tp_cols:
+        mode_filter = "AND COALESCE(mode, 'B') = 'B'" if "mode" in tp_cols else ""
+        for r in conn.execute(
+            f"SELECT fen FROM trainer_progress WHERE status IN ('solved', 'archived') {mode_filter}"
+        ).fetchall():
             if r[0]:
-                solved_fens.add(str(r[0]).strip())
+                solved_keys.add(_fen_board_key(str(r[0])))
 
     url_col = _pick_col(b_cols, ["game_url", "url"])
+    url_select = f"b.{url_col}" if url_col != "NULL" else "NULL"
+    t_col = _pick_col(b_cols, ["time_spent", "move_time"])
+    t_select = f"b.{t_col}" if t_col != "NULL" else "NULL"
     tag_col = _pick_col(b_cols, ["pattern_tag", "tag"], "'blunder'")
-    t_col = _pick_col(b_cols, ["time_spent", "move_time"], "NULL")
+    tag_select = f"b.{tag_col}" if tag_col in b_cols else tag_col
     loss_col = _pick_col(b_cols, ["loss_cp", "cp_loss"], "150")
-    my_b = "AND is_my_blunder = 1" if "is_my_blunder" in b_cols else ""
+    my_b = "AND b.is_my_blunder = 1" if "is_my_blunder" in b_cols else ""
 
-    rows = conn.execute(
+    join_sql = ""
+    cheater_sql = ""
+    g_url_col = _pick_col(g_cols, ["url", "game_url", "id"])
+    if "is_cheater" in g_cols and url_col != "NULL" and g_url_col != "NULL":
+        join_sql = f"LEFT JOIN games g ON b.{url_col} = g.{g_url_col}"
+        cheater_sql = "AND COALESCE(g.is_cheater, 0) = 0"
+
+    cur = conn.execute(
         f"""
-        SELECT {fen_col} AS fen, {played_col} AS played_uci, {best_col} AS best_uci,
-               COALESCE({loss_col}, 150) AS cp_loss, {tag_col} AS pattern_tag,
-               {url_col} AS game_url, {t_col} AS time_spent
-        FROM blunders
-        WHERE {fen_col} IS NOT NULL AND {played_col} IS NOT NULL AND {best_col} IS NOT NULL
-          AND {played_col} != {best_col} {my_b}
-        ORDER BY cp_loss DESC LIMIT 400
+        SELECT b.{fen_col} AS fen, b.{played_col} AS played_uci, b.{best_col} AS best_uci,
+               COALESCE(b.{loss_col}, 150) AS cp_loss, {tag_select} AS pattern_tag,
+               {url_select} AS game_url, {t_select} AS time_spent
+        FROM blunders b
+        {join_sql}
+        WHERE b.{fen_col} IS NOT NULL AND b.{played_col} IS NOT NULL AND b.{best_col} IS NOT NULL
+          AND b.{played_col} != '' AND b.{best_col} != ''
+          AND b.{played_col} != b.{best_col} {my_b} {cheater_sql}
+        ORDER BY COALESCE(b.{loss_col}, 150) DESC
         """
-    ).fetchall()
+    )
 
     deck: list[dict[str, Any]] = []
+    overflow: list[dict[str, Any]] = []
     used_games: set[Any] = set()
+    used_fens: set[str] = set()
     tag_counts: dict[str, int] = {}
-    for r in rows:
+
+    for r in cur:
         fen = str(r["fen"]).strip()
-        if fen in solved_fens or len(fen.split()) < 2:
+        if len(fen.split()) < 2:
+            continue
+        f_key = _fen_board_key(fen)
+        if f_key in solved_keys or f_key in used_fens:
             continue
         g_url = r["game_url"]
-        tag = str(r["pattern_tag"] or "blunder")
-        if (g_url and g_url in used_games) or tag_counts.get(tag, 0) >= 3:
+        if g_url and g_url in used_games:
             continue
-        if g_url:
-            used_games.add(g_url)
-        tag_counts[tag] = tag_counts.get(tag, 0) + 1
-        deck.append({
-            "slot_index": len(deck) + 1,
+        tag = str(r["pattern_tag"] or "blunder")
+        item = {
             "fen": fen,
+            "fen_key": f_key,
             "side": fen.split()[1],
             "played_uci": str(r["played_uci"]),
             "best_uci": str(r["best_uci"]),
@@ -637,22 +847,48 @@ def _build_deck(conn: sqlite3.Connection) -> list[dict[str, Any]]:
             "pattern_tag": tag,
             "game_url": g_url,
             "time_spent": float(r["time_spent"]) if r["time_spent"] is not None else None,
-        })
-        if len(deck) == 20:
-            break
+        }
+        if tag_counts.get(tag, 0) < 3:
+            used_fens.add(f_key)
+            if g_url:
+                used_games.add(g_url)
+            tag_counts[tag] = tag_counts.get(tag, 0) + 1
+            deck.append(item)
+            if len(deck) == 20:
+                break
+        elif len(overflow) < 40:
+            overflow.append(item)
+
+    # Второй проход: добираем до 20 задач без лимита на тег
+    if len(deck) < 20:
+        for item in overflow:
+            if item["fen_key"] in used_fens:
+                continue
+            g_url = item["game_url"]
+            if g_url and g_url in used_games:
+                continue
+            used_fens.add(item["fen_key"])
+            if g_url:
+                used_games.add(g_url)
+            deck.append(item)
+            if len(deck) == 20:
+                break
+
+    for idx, item in enumerate(deck, start=1):
+        item["slot_index"] = idx
     return deck
 
 
-def _build_globals(conn: sqlite3.Connection, now_ts: int) -> dict[str, Any]:
+def _build_globals(conn: sqlite3.Connection, now_ts: int, player_username: str) -> dict[str, Any]:
     g_cols = _table_cols(conn, "games")
     eco_col = _pick_col(g_cols, ["eco"], "''")
     name_col = _pick_col(g_cols, ["opening", "opening_name"], "''")
     line_col = _pick_col(g_cols, ["opening_line"], "''")
     white_col = _pick_col(g_cols, ["white"], "''")
     opp_name_col = _pick_col(g_cols, ["opp_username", "opponent", "opp_name"], "NULL")
-    opp_rat_col = _pick_col(g_cols, ["opp_rating", "opponent_rating"], "2500")
-    rating_col = _pick_col(g_cols, ["my_rating", "rating"], "2500")
-    acpl_col = _pick_col(g_cols, ["acpl", "my_acpl"], "55")
+    opp_rat_col = _pick_col(g_cols, ["opp_rating", "opponent_rating"], "NULL")
+    rating_col = _pick_col(g_cols, ["my_rating", "rating"], "NULL")
+    acpl_col = _pick_col(g_cols, ["acpl", "my_acpl"], "NULL")
     ts_col = _pick_col(g_cols, ["end_time", "played_at", "timestamp"], "rowid")
 
     score_expr = (
@@ -660,7 +896,9 @@ def _build_globals(conn: sqlite3.Connection, now_ts: int) -> dict[str, Any]:
         if ("won" in g_cols and "draw" in g_cols)
         else _pick_col(g_cols, ["my_score", "score"], "0.5")
     )
-    side_expr = f"CASE WHEN LOWER({white_col}) = '{PLAYER_USERNAME}' THEN 'white' ELSE 'black' END"
+    cheater_filter = "AND COALESCE(is_cheater, 0) = 0" if "is_cheater" in g_cols else ""
+    player_low = player_username.strip().lower()
+    side_expr = f"CASE WHEN LOWER({white_col}) = ? THEN 'white' ELSE 'black' END"
     cutoff_365 = now_ts - 365 * 86400
 
     openings = [
@@ -670,32 +908,37 @@ def _build_globals(conn: sqlite3.Connection, now_ts: int) -> dict[str, Any]:
             SELECT {eco_col} AS eco, MAX({name_col}) AS name, MAX({line_col}) AS opening_line,
                    {side_expr} AS side, COUNT(*) AS games,
                    ROUND(100.0 * AVG({score_expr}), 1) AS score_pct,
-                   ROUND(AVG({acpl_col}), 1) AS avg_acpl
-            FROM games WHERE {eco_col} != '' AND {ts_col} >= ?
-            GROUP BY {eco_col}, {side_expr} HAVING COUNT(*) >= 5
+                   ROUND(AVG(CASE WHEN {acpl_col} > 0 THEN {acpl_col} END), 1) AS avg_acpl
+            FROM games
+            WHERE {eco_col} != '' AND {ts_col} >= ? {cheater_filter}
+            GROUP BY {eco_col}, side HAVING COUNT(*) >= 5
             ORDER BY games DESC LIMIT 30
             """,
-            (cutoff_365,),
+            (player_low, cutoff_365),
         ).fetchall()
     ]
 
-    opp_buckets = [
-        dict(r)
-        for r in conn.execute(
-            f"""
-            SELECT CASE
-                WHEN {opp_rat_col} < 2400 THEN '< 2400'
-                WHEN {opp_rat_col} < 2500 THEN '2400-2499'
-                WHEN {opp_rat_col} < 2600 THEN '2500-2599'
-                WHEN {opp_rat_col} < 2700 THEN '2600-2699'
-                WHEN {opp_rat_col} < 2800 THEN '2700-2799'
-                ELSE '2800+'
-            END AS bucket, COUNT(*) AS games, ROUND(100.0 * AVG({score_expr}), 1) AS win_pct
-            FROM games WHERE {ts_col} >= ? GROUP BY bucket ORDER BY MIN({opp_rat_col}) ASC
-            """,
-            (cutoff_365,),
-        ).fetchall()
-    ]
+    opp_buckets: list[dict[str, Any]] = []
+    if opp_rat_col != "NULL":
+        opp_buckets = [
+            dict(r)
+            for r in conn.execute(
+                f"""
+                SELECT CASE
+                    WHEN {opp_rat_col} < 2400 THEN '< 2400'
+                    WHEN {opp_rat_col} < 2500 THEN '2400-2499'
+                    WHEN {opp_rat_col} < 2600 THEN '2500-2599'
+                    WHEN {opp_rat_col} < 2700 THEN '2600-2699'
+                    WHEN {opp_rat_col} < 2800 THEN '2700-2799'
+                    ELSE '2800+'
+                END AS bucket, COUNT(*) AS games, ROUND(100.0 * AVG({score_expr}), 1) AS win_pct
+                FROM games
+                WHERE {ts_col} >= ? AND {opp_rat_col} IS NOT NULL {cheater_filter}
+                GROUP BY bucket ORDER BY MIN({opp_rat_col}) ASC
+                """,
+                (cutoff_365,),
+            ).fetchall()
+        ]
 
     crushed_by: list[dict[str, Any]] = []
     if opp_name_col != "NULL":
@@ -705,32 +948,44 @@ def _build_globals(conn: sqlite3.Connection, now_ts: int) -> dict[str, Any]:
                 f"""
                 SELECT {opp_name_col} AS opponent, COUNT(*) AS games,
                        ROUND(100.0 * AVG({score_expr}), 1) AS score_pct,
-                       ROUND(AVG({acpl_col}), 1) AS avg_acpl
-                FROM games WHERE {opp_name_col} IS NOT NULL AND {opp_name_col} != ''
-                GROUP BY {opp_name_col} HAVING COUNT(*) >= 5 AND AVG({score_expr}) < 0.30
+                       ROUND(AVG(CASE WHEN {acpl_col} > 0 THEN {acpl_col} END), 1) AS avg_acpl
+                FROM games
+                WHERE {opp_name_col} IS NOT NULL AND {opp_name_col} != '' {cheater_filter}
+                GROUP BY {opp_name_col}
+                HAVING COUNT(*) >= 5 AND ROUND(100.0 * AVG({score_expr}), 1) <= 30.0
                 ORDER BY score_pct ASC, games DESC LIMIT 25
                 """
             ).fetchall()
         ]
 
-    all_ratings = [
-        int(r[0])
-        for r in conn.execute(f"SELECT {rating_col} FROM games WHERE {rating_col} IS NOT NULL ORDER BY {ts_col} ASC").fetchall()
-    ]
+    all_ratings: list[int] = []
+    if rating_col != "NULL":
+        all_ratings = [
+            int(r[0])
+            for r in conn.execute(
+                f"SELECT {rating_col} FROM games WHERE {rating_col} IS NOT NULL {cheater_filter} ORDER BY {ts_col} ASC"
+            ).fetchall()
+        ]
     progress_blocks = [
-        {"block": f"#{idx // 50 + 1}", "games_end": idx + len(all_ratings[idx : idx + 50]), "avg_rating": round(sum(all_ratings[idx : idx + 50]) / len(all_ratings[idx : idx + 50])), "end_rating": all_ratings[idx : idx + 50][-1]}
+        {
+            "block": f"#{idx // 50 + 1}",
+            "games_end": idx + len(all_ratings[idx : idx + 50]),
+            "avg_rating": round(sum(all_ratings[idx : idx + 50]) / len(all_ratings[idx : idx + 50])),
+            "end_rating": all_ratings[idx : idx + 50][-1],
+        }
         for idx in range(0, len(all_ratings), 50)
         if all_ratings[idx : idx + 50]
     ]
 
     return {
+        "player_username": player_username,
         "openings": openings,
         "opponents": {"crushed_by": crushed_by, "rating_buckets": opp_buckets},
         "progress": {"blocks": progress_blocks[-30:]},
         "coach": {
             "mantra": "Я — Охотник. При 🔴 СТОП-ИГРА закрываю клиент; при +3.0 держу ритм и не отдаю флаг.",
             "rules": [
-                "Светофор сессии (<30м): при ср. лаге >= 5.5 с или пике хода >= 4.5 с — немедленный стоп.",
+                "Светофор сессии (<30м): при ср. лаге >= 5.5 с или превышении пика хода сверх медианы >= 4.5 с — немедленный стоп.",
                 "Пауза 3 секунды после первого зевка — обрывай каскад.",
                 "При перевесе +3.0 и выше не зависай в расчёте: упрощай и контролируй флаг.",
                 "На ходах 16–25 («Час X») микро-пауза 0.2 сек на проверку шахов и коневых вилок.",
@@ -740,7 +995,7 @@ def _build_globals(conn: sqlite3.Connection, now_ts: int) -> dict[str, Any]:
 
 
 def _persist_ui_snapshots(db_path: Path, ui_data: dict[str, Any], now_ts: int) -> None:
-    with closing(_connect(db_path)) as conn:
+    with closing(_connect(db_path, readonly=False)) as conn:
         info = conn.execute("PRAGMA table_info(ui_snapshots);").fetchall()
         cols = {str(r[1]) for r in info}
         required = {"snapshot_key", "json_payload", "updated_at"}
@@ -779,11 +1034,10 @@ def _persist_ui_snapshots(db_path: Path, ui_data: dict[str, Any], now_ts: int) -
             rows,
         )
 
-        # Обновляем ui_trainer_deck для мгновенной загрузки колоды в app.py
-        conn.execute("DROP TABLE IF EXISTS ui_trainer_deck")
+        # Обновляем ui_trainer_deck без DROP TABLE (атомарно в той же транзакции)
         conn.execute(
             """
-            CREATE TABLE ui_trainer_deck (
+            CREATE TABLE IF NOT EXISTS ui_trainer_deck (
                 slot_index INTEGER PRIMARY KEY,
                 fen TEXT,
                 side TEXT,
@@ -796,6 +1050,7 @@ def _persist_ui_snapshots(db_path: Path, ui_data: dict[str, Any], now_ts: int) -
             )
             """
         )
+        conn.execute("DELETE FROM ui_trainer_deck")
         conn.executemany(
             """
             INSERT INTO ui_trainer_deck
@@ -816,18 +1071,37 @@ def _persist_ui_snapshots(db_path: Path, ui_data: dict[str, Any], now_ts: int) -
 def build_and_export(db_path: str | Path) -> dict[str, Any]:
     path = Path(db_path)
     now_ts = int(time.time())
-    with closing(_connect(path)) as conn:
-        windows = {win: _compute_window_stats(conn, days, now_ts) for win, days in WINDOWS_DAYS.items()}
-        globals_blk = _build_globals(conn, now_ts)
+    player_username = _load_player_username(path)
+    finite_days = [d for d in WINDOWS_DAYS.values() if d is not None]
+    max_days = None if any(d is None for d in WINDOWS_DAYS.values()) else max(finite_days)
+
+    with closing(_connect(path, readonly=True)) as conn:
+        enriched_all, blunders_by_game_all = _load_enriched_games(conn, max_days, now_ts, player_username)
+        windows: dict[str, dict[str, Any]] = {}
+        for win, days in WINDOWS_DAYS.items():
+            if days is None:
+                subset = enriched_all
+            else:
+                cutoff = now_ts - days * 86400
+                subset = [g for g in enriched_all if g["ts"] >= cutoff]
+            windows[win] = _build_window_payload(subset, blunders_by_game_all, now_ts, player_username)
+        globals_blk = _build_globals(conn, now_ts, player_username)
         deck = _build_deck(conn)
 
-    ui_data = {"updated_at": now_ts, "windows": windows, "globals": globals_blk, "deck": deck}
+    ui_data = {
+        "schema_version": SCHEMA_VERSION,
+        "player_username": player_username,
+        "updated_at": now_ts,
+        "windows": windows,
+        "globals": globals_blk,
+        "deck": deck,
+    }
     _persist_ui_snapshots(path, ui_data, now_ts)
     if callable(export_all):
         try:
             export_all(ui_data, path)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Ошибка export_all: %s", exc)
     return ui_data
 
 

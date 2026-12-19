@@ -1,12 +1,12 @@
 <!-- File: app/src/main/assets/ui/index.html -->
-<!-- Version: v30.3 -->
-<!-- Date: 2026-12-17 -->
+<!-- Version: v30.5 -->
+<!-- Date: 2026-12-19 -->
 <!DOCTYPE html>
 <html lang="ru">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-  <title>Chess Analytics — Ayrat_1986</title>
+  <title>Chess Analytics</title>
   <link rel="stylesheet" href="vendor/cm-chessboard/chessboard.css" />
   <link rel="stylesheet" href="vendor/cm-chessboard/extensions/arrows/arrows.css" />
   <link rel="stylesheet" href="vendor/cm-chessboard/extensions/markers/markers.css" />
@@ -18,23 +18,73 @@
       if (!window.AndroidBridge) return;
       let seq = 0;
       const pending = new Map();
-      window.__resolveAndroidCall = function (id, rawJson) {
+      const METHOD_TIMEOUTS_MS = {
+        sync_github_now: 180000,
+        rebuild_snapshots: 180000,
+        run_pipeline_async: 180000,
+        finish_sparring: 60000,
+        analyze_position: 60000,
+        sparring_engine_move: 30000,
+        evaluate_trainer_step: 30000,
+      };
+      const DEFAULT_TIMEOUT_MS = 20000;
+
+      function settlePending(id, ok, value) {
         const cb = pending.get(id);
         if (!cb) return;
         pending.delete(id);
+        if (cb.timer) clearTimeout(cb.timer);
+        if (ok) cb.resolve(value);
+        else cb.reject(value);
+      }
+
+      window.__resolveAndroidCall = function (id, rawJson) {
+        if (!pending.has(id)) return;
+        if (rawJson === undefined || rawJson === null || rawJson === "") {
+          settlePending(id, false, new Error("Пустой ответ от AndroidBridge"));
+          return;
+        }
         try {
-          cb.resolve(JSON.parse(rawJson));
+          const parsed = typeof rawJson === "string" ? JSON.parse(rawJson) : rawJson;
+          // Ошибка уровня диспетчера Python приходит как {"error": "..."} с единственным ключом
+          if (
+            parsed &&
+            typeof parsed === "object" &&
+            !Array.isArray(parsed) &&
+            Object.keys(parsed).length === 1 &&
+            typeof parsed.error === "string"
+          ) {
+            settlePending(id, false, new Error(parsed.error));
+          } else {
+            settlePending(id, true, parsed);
+          }
         } catch (e) {
-          cb.reject(e);
+          settlePending(id, false, e);
         }
       };
+
+      window.__rejectAndroidCall = function (id, errMsg) {
+        const err = errMsg instanceof Error ? errMsg : new Error(String(errMsg || "Ошибка AndroidBridge"));
+        settlePending(id, false, err);
+      };
+
       const proxyApi = new Proxy({}, {
         get(_, methodName) {
+          if (typeof methodName === "symbol" || methodName === "then") return undefined;
+          const name = String(methodName);
           return function (...args) {
             return new Promise((resolve, reject) => {
               const id = "c_" + (++seq);
-              pending.set(id, { resolve, reject });
-              window.AndroidBridge.callPython(id, String(methodName), JSON.stringify(args));
+              const timeoutMs = METHOD_TIMEOUTS_MS[name] || DEFAULT_TIMEOUT_MS;
+              const timer = setTimeout(() => {
+                settlePending(id, false, new Error("Таймаут вызова " + name + " (" + Math.round(timeoutMs / 1000) + " с)"));
+              }, timeoutMs);
+              pending.set(id, { resolve, reject, timer });
+              try {
+                window.AndroidBridge.callPython(id, name, JSON.stringify(args));
+              } catch (err) {
+                settlePending(id, false, err instanceof Error ? err : new Error(String(err)));
+              }
             });
           };
         }
@@ -43,7 +93,7 @@
 
       // Перехват кнопки "Обновить" для синхронизации с GitHub без потери текущей вкладки
       document.addEventListener("click", async function (e) {
-        const btn = e.target.closest("#btn-refresh");
+        const btn = e.target && typeof e.target.closest === "function" ? e.target.closest("#btn-refresh") : null;
         if (!btn) return;
         e.preventDefault();
         e.stopImmediatePropagation();
@@ -69,12 +119,12 @@
           } else {
             btn.disabled = false;
             btn.textContent = origText;
-            alert("Ошибка обновления: " + (res?.log || "неизвестная ошибка"));
+            alert("Ошибка обновления: " + (res?.log || res?.error || "неизвестная ошибка"));
           }
         } catch (err) {
           btn.disabled = false;
           btn.textContent = origText;
-          alert("Ошибка: " + err);
+          alert("Ошибка: " + (err?.message || err));
         }
       }, true);
     })();
@@ -178,7 +228,7 @@
           </div>
 
           <!-- Двойной срез: чистые партии без лага vs все партии окна (как в 00_INDEX.txt) -->
-          <div class="card" id="dual-slice-card" style="display:none; margin-bottom:12px;">
+          <div class="card" id="dual-slice-card" style="display:none;">
             <div class="card-title">
               <span>Сравнение срезов: без лагов vs все партии (Индекс)</span>
               <span class="mono kpi-sub" id="dual-slice-counts">—</span>
@@ -347,7 +397,7 @@
                 </div>
                 <div class="board-wrap" id="sparring-board"></div>
                 <div class="spar-clock-bar">
-                  <span id="spar-me-label">Ayrat_1986</span>
+                  <span id="spar-me-label">Игрок</span>
                   <span class="spar-clock mono active" id="spar-clock-me">01:00.0</span>
                 </div>
               </div>

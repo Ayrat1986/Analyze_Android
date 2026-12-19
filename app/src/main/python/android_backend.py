@@ -1,6 +1,6 @@
 # File: d:\Analyze_Android\app\src\main\python\android_backend.py
-# Version: v1.2
-# Date: 2026-12-17
+# Version: v1.3
+# Date: 2026-12-19
 
 from contextlib import closing
 from datetime import datetime
@@ -8,6 +8,7 @@ import json
 import shutil
 import sqlite3
 import sys
+from threading import RLock, Thread
 import time
 import traceback
 import urllib.request
@@ -18,6 +19,13 @@ import app as desktop_app
 
 _API_INSTANCE: desktop_app.DesktopAPI | None = None
 _BASE_PATH: Path | None = None
+_DB_LOCK = RLock()
+_NO_DB_METHODS = {
+    "analyze_position",
+    "evaluate_trainer_step",
+    "sparring_engine_move",
+    "set_compact_mode",
+}
 
 
 def _log_sync(msg: str) -> None:
@@ -49,12 +57,16 @@ def _get_build_ui_data() -> Any:
     return build_ui_data
 
 
-def _ensure_ui_snapshots_schema(db_path: Path) -> None:
-    """Сбрасывает ui_snapshots при несовпадении схемы (например, built_at NOT NULL из GitHub)."""
+def _quote_cols(cols: list[str]) -> str:
+    return ", ".join(f'"{c}"' for c in cols)
+
+
+def _backup_ui_snapshots_if_mismatch(db_path: Path) -> bool:
+    """Переименовывает ui_snapshots в _ui_snapshots_bak при несовпадении схемы (с возможностью отката)."""
     with closing(sqlite3.connect(str(db_path))) as conn:
         info = conn.execute("PRAGMA table_info(ui_snapshots)").fetchall()
         if not info:
-            return
+            return False
         cols = {str(r[1]) for r in info}
         required = {"snapshot_key", "json_payload", "updated_at"}
         has_extra_notnull = any(
@@ -63,10 +75,46 @@ def _ensure_ui_snapshots_schema(db_path: Path) -> None:
         )
         if not required.issubset(cols) or has_extra_notnull:
             _log_sync(
-                f"ui_snapshots schema mismatch ({sorted(cols)}), dropping table for clean rebuild"
+                f"ui_snapshots schema mismatch ({sorted(cols)}), moving to _ui_snapshots_bak"
             )
-            conn.execute("DROP TABLE IF EXISTS ui_snapshots")
+            conn.execute("DROP TABLE IF EXISTS _ui_snapshots_bak")
+            conn.execute("ALTER TABLE ui_snapshots RENAME TO _ui_snapshots_bak")
             conn.commit()
+            return True
+    return False
+
+
+def _drop_ui_snapshots_backup(db_path: Path) -> None:
+    try:
+        with closing(sqlite3.connect(str(db_path))) as conn:
+            conn.execute("DROP TABLE IF EXISTS _ui_snapshots_bak")
+            conn.commit()
+    except Exception as exc:
+        _log_sync(f"_ui_snapshots_bak cleanup warning: {exc}")
+
+
+def _restore_ui_snapshots_backup(db_path: Path) -> None:
+    try:
+        with closing(sqlite3.connect(str(db_path))) as conn:
+            has_bak = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='_ui_snapshots_bak'"
+            ).fetchone()
+            if has_bak:
+                conn.execute("DROP TABLE IF EXISTS ui_snapshots")
+                conn.execute("ALTER TABLE _ui_snapshots_bak RENAME TO ui_snapshots")
+                conn.commit()
+                _log_sync("ui_snapshots restored from _ui_snapshots_bak after rebuild error")
+    except Exception as exc:
+        _log_sync(f"ui_snapshots restore warning: {exc}")
+
+
+def _safe_warmup(engine: Any) -> None:
+    try:
+        if hasattr(engine, "warmup"):
+            ok = engine.warmup()
+            _log_sync(f"stockfish warmup: ok={ok}")
+    except Exception as exc:
+        _log_sync(f"stockfish warmup warning: {exc}")
 
 
 def init_backend(files_dir: str, stockfish_so_path: str) -> None:
@@ -83,12 +131,13 @@ def init_backend(files_dir: str, stockfish_so_path: str) -> None:
     sf_file = Path(stockfish_so_path)
     if sf_file.exists():
         _API_INSTANCE._engine._find_exe = lambda: sf_file  # type: ignore
+        Thread(target=_safe_warmup, args=(_API_INSTANCE._engine,), daemon=True).start()
 
     _API_INSTANCE.run_pipeline_async = _run_android_pipeline  # type: ignore
 
     db_size = desktop_app.DB_PATH.stat().st_size if desktop_app.DB_PATH.exists() else -1
     _log_sync(
-        f"init_backend: v1.2 base={base} db_size={db_size} sf_exists={sf_file.exists()}"
+        f"init_backend: v1.3 base={base} db_size={db_size} sf_exists={sf_file.exists()}"
     )
 
 
@@ -117,23 +166,124 @@ def _backup_local_table(
     ).fetchone()
     if not exists:
         return [], []
-    cols = [r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall() if r[1] != "id"]
+    cols = [
+        str(r[1])
+        for r in conn.execute(f"PRAGMA table_info({table})").fetchall()
+        if r[1] != "id"
+    ]
     if not cols:
         return [], []
-    rows = conn.execute(f"SELECT {', '.join(cols)} FROM {table}").fetchall()
+    rows = conn.execute(f"SELECT {_quote_cols(cols)} FROM {table}").fetchall()
     return cols, rows
 
 
-def _restore_local_table(
-    conn: sqlite3.Connection, table: str, cols: list[str], rows: list[tuple[Any, ...]]
+def _restore_trainer_progress(
+    conn: sqlite3.Connection, cols: list[str], rows: list[tuple[Any, ...]]
 ) -> None:
     if not cols or not rows:
         return
-    placeholders = ", ".join("?" for _ in cols)
-    conn.executemany(
-        f"INSERT OR IGNORE INTO {table} ({', '.join(cols)}) VALUES ({placeholders})",
-        rows,
-    )
+    new_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(trainer_progress)").fetchall()}
+    common_pairs = [(i, c) for i, c in enumerate(cols) if c in new_cols]
+    if not common_pairs:
+        return
+    common_cols = [c for _, c in common_pairs]
+    c_idx = {c: pos for pos, c in enumerate(common_cols)}
+
+    def row_key(vals: tuple[Any, ...]) -> tuple[str, str, str]:
+        th = vals[c_idx["task_hash"]] if "task_hash" in c_idx else None
+        fen = vals[c_idx["fen"]] if "fen" in c_idx else ""
+        mode = vals[c_idx["mode"]] if "mode" in c_idx else ""
+        if th:
+            return ("h", str(th), str(mode or ""))
+        return ("f", str(fen or ""), str(mode or ""))
+
+    def row_freshness(vals: tuple[Any, ...]) -> tuple[int, int]:
+        ls = vals[c_idx["last_seen"]] if "last_seen" in c_idx else None
+        ca = vals[c_idx["created_at"]] if "created_at" in c_idx else None
+        att = vals[c_idx["attempts"]] if "attempts" in c_idx else None
+        return (int(ls or ca or 0), int(att or 0))
+
+    best_by_key: dict[tuple[str, str, str], tuple[Any, ...]] = {}
+    for raw_r in rows:
+        vals = tuple(raw_r[i] for i, _ in common_pairs)
+        k = row_key(vals)
+        if k not in best_by_key or row_freshness(vals) > row_freshness(best_by_key[k]):
+            best_by_key[k] = vals
+
+    existing_rows = conn.execute(
+        f"SELECT id, {_quote_cols(common_cols)} FROM trainer_progress"
+    ).fetchall()
+    existing_map: dict[tuple[str, str, str], tuple[int, tuple[Any, ...]]] = {}
+    for er in existing_rows:
+        eid = int(er[0])
+        evals = tuple(er[1:])
+        k = row_key(evals)
+        if k not in existing_map or row_freshness(evals) > row_freshness(existing_map[k][1]):
+            existing_map[k] = (eid, evals)
+
+    placeholders = ", ".join("?" for _ in common_cols)
+    set_clause = ", ".join(f'"{c}" = ?' for c in common_cols)
+    to_insert: list[tuple[Any, ...]] = []
+    to_update: list[tuple[Any, ...]] = []
+
+    for k, vals in best_by_key.items():
+        if k not in existing_map:
+            to_insert.append(vals)
+        else:
+            eid, evals = existing_map[k]
+            if row_freshness(vals) > row_freshness(evals):
+                to_update.append((*vals, eid))
+
+    if to_insert:
+        conn.executemany(
+            f"INSERT INTO trainer_progress ({_quote_cols(common_cols)}) VALUES ({placeholders})",
+            to_insert,
+        )
+    if to_update:
+        conn.executemany(
+            f"UPDATE trainer_progress SET {set_clause} WHERE id = ?",
+            to_update,
+        )
+
+
+def _restore_sparring_games(
+    conn: sqlite3.Connection, cols: list[str], rows: list[tuple[Any, ...]]
+) -> None:
+    if not cols or not rows:
+        return
+    new_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(sparring_games)").fetchall()}
+    common_pairs = [(i, c) for i, c in enumerate(cols) if c in new_cols]
+    if not common_pairs:
+        return
+    common_cols = [c for _, c in common_pairs]
+    c_idx = {c: pos for pos, c in enumerate(common_cols)}
+    key_cols = [
+        c for c in ("played_at", "stockfish_elo", "mode", "user_color", "pgn") if c in c_idx
+    ]
+    if not key_cols:
+        key_cols = common_cols
+
+    def make_key(vals: tuple[Any, ...]) -> tuple[Any, ...]:
+        return tuple(vals[c_idx[c]] for c in key_cols)
+
+    existing_keys = {
+        make_key(tuple(r))
+        for r in conn.execute(f"SELECT {_quote_cols(common_cols)} FROM sparring_games").fetchall()
+    }
+    placeholders = ", ".join("?" for _ in common_cols)
+    to_insert: list[tuple[Any, ...]] = []
+    for raw_r in rows:
+        vals = tuple(raw_r[i] for i, _ in common_pairs)
+        k = make_key(vals)
+        if k not in existing_keys:
+            existing_keys.add(k)
+            to_insert.append(vals)
+
+    if to_insert:
+        conn.executemany(
+            f"INSERT INTO sparring_games ({_quote_cols(common_cols)}) VALUES ({placeholders})",
+            to_insert,
+        )
 
 
 def _download_url_to_file(url: str, dest: Path, token: str) -> tuple[bool, int, str]:
@@ -241,27 +391,44 @@ def _download_url_to_file(url: str, dest: Path, token: str) -> tuple[bool, int, 
         return False, 0, f"Ошибка загрузки с GitHub (urllib): {exc}"
 
 
+def _rebuild_snapshots_locked(db_path: Path) -> tuple[bool, float, str]:
+    try:
+        build_ui_data = _get_build_ui_data()
+    except Exception as exc:
+        _log_sync(f"build_ui_data import ERROR: {exc}\n{traceback.format_exc()}")
+        return False, 0.0, f"Модуль build_ui_data недоступен: {exc}"
+
+    t0 = time.monotonic()
+    had_bak = False
+    try:
+        had_bak = _backup_ui_snapshots_if_mismatch(db_path)
+        build_ui_data.build_and_export(db_path)
+        if had_bak:
+            _drop_ui_snapshots_backup(db_path)
+        return True, time.monotonic() - t0, "ok"
+    except Exception as exc:
+        if had_bak:
+            _restore_ui_snapshots_backup(db_path)
+        _log_sync(f"build_ui_data ERROR: {exc}\n{traceback.format_exc()}")
+        return False, time.monotonic() - t0, str(exc)
+
+
 def rebuild_snapshots() -> dict[str, Any]:
     if _API_INSTANCE is None:
         return {"ok": False, "log": "Backend не инициализирован"}
     db_path = desktop_app.DB_PATH
     if not db_path.exists():
         return {"ok": False, "log": "Файл data/chess.db не найден"}
-    try:
-        t0 = time.monotonic()
-        _log_sync("rebuild_snapshots: start")
-        _ensure_ui_snapshots_schema(db_path)
-        build_ui_data = _get_build_ui_data()
-        build_ui_data.build_and_export(db_path)
-        dt = time.monotonic() - t0
+    _log_sync("rebuild_snapshots: start")
+    with _DB_LOCK:
+        ok, dt, err = _rebuild_snapshots_locked(db_path)
+    if ok:
         _log_sync(f"rebuild_snapshots: ok ({dt:.1f}s)")
         return {"ok": True, "log": f"Витрины ui_snapshots и колода пересчитаны ({dt:.1f} с)"}
-    except Exception as exc:
-        _log_sync(f"rebuild_snapshots ERROR: {exc}\n{traceback.format_exc()}")
-        return {"ok": False, "log": f"Ошибка пересчёта витрин: {exc}"}
+    return {"ok": False, "log": f"Ошибка пересчёта витрин: {err}"}
 
 
-def _sync_db_from_github() -> tuple[bool, str]:
+def _sync_db_from_github() -> tuple[bool, bool, str]:
     assert _API_INSTANCE is not None and _BASE_PATH is not None
     t_start = time.monotonic()
     cfg = _load_github_config()
@@ -278,7 +445,7 @@ def _sync_db_from_github() -> tuple[bool, str]:
 
     _log_sync(f"sync START: repo={cfg['repo']} branch={cfg['branch']} has_token={bool(cfg['token'])}")
 
-    # 1. Сохраняем локальный прогресс тренажёра и спарринги из текущей базы
+    # 1. Под блокировкой сохраняем локальный прогресс тренажёра и спарринги
     prog_cols: list[str] = []
     saved_progress: list[tuple[Any, ...]] = []
     spar_cols: list[str] = []
@@ -286,78 +453,87 @@ def _sync_db_from_github() -> tuple[bool, str]:
     spar_ddl: str | None = None
     old_games_cnt = -1
 
-    if db_path.exists():
-        try:
-            with closing(sqlite3.connect(str(db_path))) as old_conn:
-                _API_INSTANCE._ensure_trainer_progress_table(old_conn)
-                old_conn.commit()
-                try:
-                    old_games_cnt = int(old_conn.execute("SELECT COUNT(*) FROM games").fetchone()[0])
-                except Exception:
-                    old_games_cnt = -1
-                prog_cols, saved_progress = _backup_local_table(old_conn, "trainer_progress")
-                ddl_row = old_conn.execute(
-                    "SELECT sql FROM sqlite_master WHERE type='table' AND name='sparring_games'"
-                ).fetchone()
-                if ddl_row and ddl_row[0]:
-                    spar_ddl = str(ddl_row[0])
-                    spar_cols, saved_sparring = _backup_local_table(old_conn, "sparring_games")
-            _log_sync(
-                f"backup ok: old_games={old_games_cnt} progress={len(saved_progress)} sparring={len(saved_sparring)}"
-            )
-        except Exception as exc:
-            _log_sync(f"backup warning: {exc}")
+    with _DB_LOCK:
+        if db_path.exists():
+            try:
+                with closing(sqlite3.connect(str(db_path))) as old_conn:
+                    _API_INSTANCE._ensure_trainer_progress_table(old_conn)
+                    old_conn.commit()
+                    try:
+                        old_games_cnt = int(
+                            old_conn.execute("SELECT COUNT(*) FROM games").fetchone()[0]
+                        )
+                    except Exception:
+                        old_games_cnt = -1
+                    prog_cols, saved_progress = _backup_local_table(old_conn, "trainer_progress")
+                    ddl_row = old_conn.execute(
+                        "SELECT sql FROM sqlite_master WHERE type='table' AND name='sparring_games'"
+                    ).fetchone()
+                    if ddl_row and ddl_row[0]:
+                        spar_ddl = str(ddl_row[0])
+                        spar_cols, saved_sparring = _backup_local_table(old_conn, "sparring_games")
+                    try:
+                        old_conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                    except Exception:
+                        pass
+                _log_sync(
+                    f"backup ok: old_games={old_games_cnt} progress={len(saved_progress)} sparring={len(saved_sparring)}"
+                )
+            except Exception as exc:
+                _log_sync(f"backup warning: {exc}")
 
-    # 2. Скачиваем свежую базу с GitHub во временный файл
+    # 2. Скачиваем свежую базу с GitHub (вне _DB_LOCK, UI продолжает работать)
     dl_ok, total_bytes, dl_msg = _download_url_to_file(url, tmp_db, cfg["token"])
     if not dl_ok:
         _log_sync(f"sync FAILED at download: {dl_msg}")
-        return False, dl_msg
+        return False, False, dl_msg
     _log_sync(f"download ok: {total_bytes} bytes via {dl_msg}")
 
-    # 3. Проверяем целостность скачанной базы SQLite
+    # 3. Проверяем целостность скачанной базы SQLite (вне _DB_LOCK)
     try:
         with closing(sqlite3.connect(str(tmp_db))) as check_conn:
+            qc = check_conn.execute("PRAGMA quick_check(1)").fetchone()
+            if not qc or str(qc[0]).lower() != "ok":
+                raise sqlite3.DatabaseError(f"quick_check={qc[0] if qc else 'empty'}")
             games_cnt = int(check_conn.execute("SELECT COUNT(*) FROM games").fetchone()[0])
         _log_sync(f"sqlite check ok: games={games_cnt}")
     except Exception as exc:
         tmp_db.unlink(missing_ok=True)
         _log_sync(f"sqlite check FAILED: {exc}\n{traceback.format_exc()}")
-        return False, f"Скачанный файл повреждён: {exc}"
+        return False, False, f"Скачанный файл повреждён: {exc}"
 
-    # 4. Заменяем базу (очищая WAL-хвосты) и восстанавливаем локальные таблицы
-    for suffix in ("-wal", "-shm"):
-        wal_file = Path(str(db_path) + suffix)
-        if wal_file.exists():
-            try:
-                wal_file.unlink()
-            except Exception as exc:
-                _log_sync(f"wal cleanup warning ({suffix}): {exc}")
+    # 4–5. Атомарно заменяем базу, восстанавливаем локальные таблицы и пересчитываем витрины
+    db_updated = False
+    with _DB_LOCK:
+        for suffix in ("-wal", "-shm"):
+            wal_file = Path(str(db_path) + suffix)
+            if wal_file.exists():
+                try:
+                    wal_file.unlink()
+                except Exception as exc:
+                    _log_sync(f"wal cleanup warning ({suffix}): {exc}")
 
-    tmp_db.replace(db_path)
+        tmp_db.replace(db_path)
+        db_updated = True
 
-    try:
-        with closing(sqlite3.connect(str(db_path))) as new_conn:
-            _API_INSTANCE._ensure_trainer_progress_table(new_conn)
-            _restore_local_table(new_conn, "trainer_progress", prog_cols, saved_progress)
-            if spar_ddl:
-                spar_exists = new_conn.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sparring_games'"
-                ).fetchone()
-                if not spar_exists:
-                    new_conn.execute(spar_ddl)
-                _restore_local_table(new_conn, "sparring_games", spar_cols, saved_sparring)
-            new_conn.commit()
-    except Exception as exc:
-        _log_sync(f"restore local tables warning: {exc}\n{traceback.format_exc()}")
+        try:
+            with closing(sqlite3.connect(str(db_path))) as new_conn:
+                _API_INSTANCE._ensure_trainer_progress_table(new_conn)
+                _restore_trainer_progress(new_conn, prog_cols, saved_progress)
+                if spar_ddl:
+                    spar_exists = new_conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sparring_games'"
+                    ).fetchone()
+                    if not spar_exists:
+                        new_conn.execute(spar_ddl)
+                    _restore_sparring_games(new_conn, spar_cols, saved_sparring)
+                new_conn.commit()
+        except Exception as exc:
+            _log_sync(f"restore local tables warning: {exc}\n{traceback.format_exc()}")
 
-    # 5. Выравниваем схему ui_snapshots и локально пересчитываем витрины/колоду v30.1
-    try:
-        t_ui = time.monotonic()
-        _ensure_ui_snapshots_schema(db_path)
-        build_ui_data = _get_build_ui_data()
-        build_ui_data.build_and_export(db_path)
-        dt_ui = time.monotonic() - t_ui
+        ui_ok, dt_ui, ui_err = _rebuild_snapshots_locked(db_path)
+
+    if ui_ok:
         dt_all = time.monotonic() - t_start
         mb = total_bytes / (1024 * 1024)
         msg = (
@@ -365,26 +541,25 @@ def _sync_db_from_github() -> tuple[bool, str]:
             f"({dt_all:.1f} с, витрины {dt_ui:.1f} с)"
         )
         _log_sync(f"sync DONE: {msg}")
-        return True, msg
-    except Exception as exc:
-        _log_sync(f"build_ui_data ERROR: {exc}\n{traceback.format_exc()}")
-        return False, f"База обновлена ({games_cnt} партий), но ошибка витрин: {exc}"
+        return True, db_updated, msg
+
+    return False, db_updated, f"База обновлена ({games_cnt} партий), но ошибка витрин: {ui_err}"
 
 
 def sync_github_now() -> dict[str, Any]:
     if _API_INSTANCE is None or _BASE_PATH is None:
-        return {"ok": False, "log": "Backend не инициализирован"}
+        return {"ok": False, "db_updated": False, "log": "Backend не инициализирован"}
     with _API_INSTANCE._pipeline_lock:
         if _API_INSTANCE._pipeline_running:
             _log_sync("sync_github_now: already running")
-            return {"ok": False, "log": "Обновление уже выполняется"}
+            return {"ok": False, "db_updated": False, "log": "Обновление уже выполняется"}
         _API_INSTANCE._pipeline_running = True
     try:
-        ok, msg = _sync_db_from_github()
-        return {"ok": ok, "log": msg}
+        ok, db_updated, msg = _sync_db_from_github()
+        return {"ok": ok, "db_updated": db_updated, "log": msg}
     except Exception as exc:
         _log_sync(f"sync_github_now UNHANDLED: {exc}\n{traceback.format_exc()}")
-        return {"ok": False, "log": str(exc)}
+        return {"ok": False, "db_updated": False, "log": str(exc)}
     finally:
         with _API_INSTANCE._pipeline_lock:
             _API_INSTANCE._pipeline_running = False
@@ -393,7 +568,11 @@ def sync_github_now() -> dict[str, Any]:
 def _run_android_pipeline() -> dict[str, Any]:
     _log_sync("_run_android_pipeline invoked")
     res = sync_github_now()
-    return {"started": res["ok"], "error": res["log"] if not res["ok"] else ""}
+    return {
+        "started": res["ok"],
+        "db_updated": res.get("db_updated", False),
+        "error": res["log"] if not res["ok"] else "",
+    }
 
 
 def dispatch(method: str, args_json: str) -> str:
@@ -411,7 +590,11 @@ def dispatch(method: str, args_json: str) -> str:
         if not callable(fn):
             _log_sync(f"dispatch UNKNOWN method: {method}")
             return json.dumps({"error": f"Unknown method: {method}"}, ensure_ascii=False)
-        res = fn(*args)
+        if method in _NO_DB_METHODS:
+            res = fn(*args)
+        else:
+            with _DB_LOCK:
+                res = fn(*args)
         return json.dumps(res, ensure_ascii=False)
     except Exception as exc:
         _log_sync(f"dispatch ERROR ({method}): {exc}\n{traceback.format_exc()}")

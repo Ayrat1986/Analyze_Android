@@ -1,8 +1,8 @@
 # File: app/src/main/python/sparring_engine.py
-# Version: v30.2
-# Date: 2026-12-16
+# Version: v30.3
+# Date: 2026-12-19
 
-import math
+import queue
 import random
 import re
 import shutil
@@ -11,7 +11,7 @@ import subprocess
 import time
 from contextlib import closing
 from pathlib import Path
-from threading import Lock
+from threading import Lock, Thread
 from typing import Any, Callable
 
 try:
@@ -56,14 +56,26 @@ _ACTIVE_SAN_RE = re.compile(r"[x+#]")
 
 
 class PersistentStockfish:
-    """Постоянный UCI-процесс Stockfish с поддержкой MultiPV=3 и UCI_Elo."""
+    """Постоянный UCI-процесс Stockfish с поддержкой MultiPV=3, UCI_Elo и реального таймаута."""
 
     def __init__(self, base_dir_getter: Callable[[], Path]) -> None:
         self._get_base_dir = base_dir_getter
         self._lock = Lock()
         self._proc: subprocess.Popen[str] | None = None
+        self._out_q: queue.Queue[str | None] | None = None
         self._exe_path: Path | None = None
         self._last_elo: int | None = -1
+        self._last_multipv: int | None = None
+
+    @staticmethod
+    def _pump_stdout(pipe: Any, out_q: "queue.Queue[str | None]") -> None:
+        try:
+            for line in pipe:
+                out_q.put(line)
+        except Exception:
+            pass
+        finally:
+            out_q.put(None)
 
     def _find_exe(self) -> Path | None:
         base_dir = self._get_base_dir()
@@ -89,13 +101,20 @@ class PersistentStockfish:
         return Path(which_sf) if which_sf else None
 
     def _read_until(self, prefix: str, timeout: float = 12.0) -> list[str]:
-        if not self._proc or not self._proc.stdout:
+        out_q = self._out_q
+        if self._proc is None or out_q is None:
             return []
         lines: list[str] = []
         deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            line = self._proc.stdout.readline()
-            if not line:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                line = out_q.get(timeout=remaining)
+            except queue.Empty:
+                break
+            if line is None:
                 break
             s = line.strip()
             lines.append(s)
@@ -109,7 +128,7 @@ class PersistentStockfish:
             self._proc.stdin.flush()
 
     def _ensure_started(self) -> bool:
-        if self._proc is not None and self._proc.poll() is None:
+        if self._proc is not None and self._proc.poll() is None and self._out_q is not None:
             return True
         self.close()
         exe = self._find_exe()
@@ -117,7 +136,8 @@ class PersistentStockfish:
             return False
         self._exe_path = exe
         self._last_elo = -1
-        self._proc = subprocess.Popen(
+        self._last_multipv = None
+        proc = subprocess.Popen(
             [str(exe)],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
@@ -126,17 +146,37 @@ class PersistentStockfish:
             bufsize=1,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
-        self._send("uci")
-        self._read_until("uciok", timeout=8.0)
-        self._send("setoption name Threads value 2")
-        self._send("setoption name Hash value 64")
-        self._send("isready")
-        ready = self._read_until("readyok", timeout=8.0)
-        return any(r.startswith("readyok") for r in ready)
+        out_q: queue.Queue[str | None] = queue.Queue()
+        self._proc = proc
+        self._out_q = out_q
+        if proc.stdout is not None:
+            Thread(target=self._pump_stdout, args=(proc.stdout, out_q), daemon=True).start()
 
-    def _apply_strength(self, elo: int | None) -> None:
+        try:
+            self._send("uci")
+            uci_lines = self._read_until("uciok", timeout=8.0)
+            if not any(r.startswith("uciok") for r in uci_lines):
+                self.close()
+                return False
+            self._send("setoption name Threads value 2")
+            self._send("setoption name Hash value 64")
+            self._send("isready")
+            ready = self._read_until("readyok", timeout=8.0)
+            if not any(r.startswith("readyok") for r in ready):
+                self.close()
+                return False
+            return True
+        except Exception:
+            self.close()
+            return False
+
+    def warmup(self) -> bool:
+        with self._lock:
+            return self._ensure_started()
+
+    def _apply_strength(self, elo: int | None) -> bool:
         if elo == self._last_elo:
-            return
+            return False
         if elo is None or elo >= 3100:
             self._send("setoption name UCI_LimitStrength value false")
         else:
@@ -144,11 +184,12 @@ class PersistentStockfish:
             self._send("setoption name UCI_LimitStrength value true")
             self._send(f"setoption name UCI_Elo value {clamped}")
         self._last_elo = elo
+        return True
 
     def evaluate_multipv(
         self,
         fen: str,
-        depth: int = 15,
+        depth: int | None = 15,
         multipv: int = 3,
         elo: int | None = None,
         movetime_ms: int | None = None,
@@ -157,19 +198,36 @@ class PersistentStockfish:
             if not self._ensure_started():
                 return {"ok": False, "error": "Движок Stockfish не найден."}
             try:
-                self._apply_strength(elo)
+                need_ready = self._apply_strength(elo)
                 mpv = max(1, min(5, int(multipv)))
-                self._send(f"setoption name MultiPV value {mpv}")
-                self._send("isready")
-                self._read_until("readyok", timeout=5.0)
+                if mpv != self._last_multipv:
+                    self._send(f"setoption name MultiPV value {mpv}")
+                    self._last_multipv = mpv
+                    need_ready = True
+
+                if need_ready:
+                    self._send("isready")
+                    ready = self._read_until("readyok", timeout=5.0)
+                    if not any(r.startswith("readyok") for r in ready):
+                        self.close()
+                        return {"ok": False, "error": "Stockfish не ответил на readyok."}
 
                 self._send(f"position fen {fen}")
-                if movetime_ms is not None:
-                    self._send(f"go movetime {int(movetime_ms)}")
-                else:
-                    self._send(f"go depth {int(depth)}")
+                go_parts = ["go"]
+                if depth is not None and int(depth) > 0:
+                    go_parts.extend(["depth", str(int(depth))])
+                if movetime_ms is not None and int(movetime_ms) > 0:
+                    go_parts.extend(["movetime", str(int(movetime_ms))])
+                if len(go_parts) == 1:
+                    go_parts.extend(["depth", "12"])
+                self._send(" ".join(go_parts))
 
-                lines = self._read_until("bestmove ", timeout=18.0)
+                read_timeout = (
+                    max(8.0, float(movetime_ms) / 1000.0 + 6.0)
+                    if movetime_ms is not None and int(movetime_ms) > 0
+                    else 18.0
+                )
+                lines = self._read_until("bestmove ", timeout=read_timeout)
                 best_move: str | None = None
                 pv_map: dict[int, dict[str, Any]] = {}
 
@@ -177,7 +235,11 @@ class PersistentStockfish:
                     if s.startswith("info ") and " pv " in s:
                         tokens = s.split()
                         is_bound = "upperbound" in tokens or "lowerbound" in tokens
-                        pv_num = int(tokens[tokens.index("multipv") + 1]) if "multipv" in tokens else 1
+                        pv_num = (
+                            int(tokens[tokens.index("multipv") + 1])
+                            if "multipv" in tokens
+                            else 1
+                        )
                         if is_bound and pv_num in pv_map:
                             continue
                         stm_cp: int | None = None
@@ -198,7 +260,10 @@ class PersistentStockfish:
                     elif s.startswith("bestmove "):
                         best_move = s.split()[1]
 
-                if not best_move or best_move == "(none)":
+                if best_move is None:
+                    self.close()
+                    return {"ok": False, "error": "Таймаут ответа Stockfish."}
+                if best_move == "(none)":
                     return {"ok": False, "error": "В позиции нет легальных ходов."}
 
                 sorted_lines = [pv_map[k] for k in sorted(pv_map.keys())]
@@ -224,13 +289,26 @@ class PersistentStockfish:
         return self.evaluate_multipv(fen, depth=depth, multipv=1, elo=None)
 
     def close(self) -> None:
-        if self._proc is not None:
+        proc = self._proc
+        self._proc = None
+        self._out_q = None
+        self._last_elo = -1
+        self._last_multipv = None
+        if proc is not None:
             try:
-                self._send("quit")
-                self._proc.terminate()
+                if proc.stdin:
+                    proc.stdin.write("quit\n")
+                    proc.stdin.flush()
             except Exception:
                 pass
-            self._proc = None
+            try:
+                proc.terminate()
+                proc.wait(timeout=1.5)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
 
 
 class SparringManager:
@@ -247,7 +325,11 @@ class SparringManager:
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self._get_db_path()), timeout=15.0)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA busy_timeout=15000;")
+        try:
+            conn.execute("PRAGMA journal_mode=WAL;")
+        except sqlite3.OperationalError:
+            pass
         return conn
 
     def ensure_table(self, conn: sqlite3.Connection) -> None:
@@ -276,13 +358,29 @@ class SparringManager:
             """
         )
 
+    @staticmethod
+    def _find_blunder_col(cols: list[str], exact: list[str], substr: list[str]) -> str | None:
+        low_map = {c.lower(): c for c in cols}
+        for cand in exact:
+            if cand.lower() in low_map:
+                return low_map[cand.lower()]
+        for sub in substr:
+            for c in cols:
+                if sub.lower() in c.lower():
+                    return c
+        return None
+
     def get_start_setup(
         self,
         scenario: str = "standard",
         user_color: str = "random",
     ) -> dict[str, Any]:
         color = random.choice(["white", "black"]) if user_color == "random" else user_color
-        start_fen = chess.STARTING_FEN if chess else "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
+        start_fen = (
+            chess.STARTING_FEN
+            if chess
+            else "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
+        )
         title = "Стандартная партия"
 
         if scenario == "endgame":
@@ -294,21 +392,32 @@ class SparringManager:
         elif scenario == "advantage":
             try:
                 with closing(self._connect()) as conn:
-                    rows = conn.execute(
-                        """
-                        SELECT fen_before, pattern_tag FROM blunders
-                        WHERE is_my_blunder = 1 AND fen_before IS NOT NULL
-                        ORDER BY RANDOM() LIMIT 30
-                        """
-                    ).fetchall()
-                    for r in rows:
-                        fen_cand = str(r["fen_before"]).strip()
-                        parts = fen_cand.split()
-                        if len(parts) >= 2:
-                            start_fen = fen_cand
-                            color = "white" if parts[1] == "w" else "black"
-                            title = f"Дожимание позиции ({r['pattern_tag'] or 'миттельшпиль'})"
-                            break
+                    cols = [
+                        str(r[1])
+                        for r in conn.execute("PRAGMA table_info(blunders)").fetchall()
+                    ]
+                    fen_col = self._find_blunder_col(
+                        cols, ["fen_before", "fen", "before_fen", "pos_fen"], ["fen"]
+                    )
+                    tag_col = self._find_blunder_col(
+                        cols, ["pattern_tag", "tag", "pattern", "category"], ["pattern", "tag"]
+                    )
+                    if fen_col:
+                        tag_sel = f'"{tag_col}" AS tag' if tag_col else "NULL AS tag"
+                        my_filter = "is_my_blunder = 1 AND " if "is_my_blunder" in cols else ""
+                        rows = conn.execute(
+                            f'SELECT "{fen_col}" AS fen, {tag_sel} FROM blunders '
+                            f'WHERE {my_filter}"{fen_col}" IS NOT NULL AND "{fen_col}" != "" '
+                            f"ORDER BY RANDOM() LIMIT 30"
+                        ).fetchall()
+                        for r in rows:
+                            fen_cand = str(r["fen"]).strip()
+                            parts = fen_cand.split()
+                            if len(parts) >= 2:
+                                start_fen = fen_cand
+                                color = "white" if parts[1] == "w" else "black"
+                                title = f"Дожимание позиции ({r['tag'] or 'миттельшпиль'})"
+                                break
             except Exception:
                 pass
 
@@ -335,14 +444,26 @@ class SparringManager:
             lines = res.get("lines") or []
             chosen = res["best_uci"]
             if chess is not None and len(lines) > 1:
+                base_mate = lines[0].get("stm_mate")
+                # Не жертвуем форсированным матом за движок ради «острого» хода
+                if base_mate is not None and int(base_mate) > 0:
+                    return {"ok": True, "best_uci": chosen}
                 board = chess.Board(fen)
-                base_cp = int(lines[0]["stm_cp"] or 0)
+                base_cp = self._stm_to_cp(lines[0])
                 for ln in lines:
-                    cp = int(ln["stm_cp"] or 0)
                     mv_uci = ln["pv"][0]
-                    if abs(base_cp - cp) <= 75:
-                        mv = chess.Move.from_uci(mv_uci)
-                        if mv in board.legal_moves and (board.is_capture(mv) or board.gives_check(mv)):
+                    cand_mate = ln.get("stm_mate")
+                    if cand_mate is not None and int(cand_mate) < 0:
+                        continue
+                    cand_cp = self._stm_to_cp(ln)
+                    if (base_cp - cand_cp) <= 75:
+                        try:
+                            mv = chess.Move.from_uci(mv_uci)
+                        except ValueError:
+                            continue
+                        if mv in board.legal_moves and (
+                            board.is_capture(mv) or board.gives_check(mv)
+                        ):
                             chosen = mv_uci
                             break
             return {"ok": True, "best_uci": chosen}
@@ -381,13 +502,18 @@ class SparringManager:
         blunder_move_indices: list[int] = []
         max_advantage_cp = 0
 
-        for idx, item in enumerate(moves_data):
+        for item in moves_data:
             uci = str(item.get("uci") or "").strip()
             t_spent = max(0.05, float(item.get("time_spent") or 1.0))
-            clock_left = float(item.get("clock_left") if item.get("clock_left") is not None else 60.0)
+            clock_left = float(
+                item.get("clock_left") if item.get("clock_left") is not None else 60.0
+            )
             if not uci:
                 continue
-            mv = chess.Move.from_uci(uci)
+            try:
+                mv = chess.Move.from_uci(uci)
+            except ValueError:
+                break
             if mv not in board.legal_moves:
                 break
 
@@ -402,16 +528,25 @@ class SparringManager:
                     active_moves += 1
 
                 fen_before = board.fen()
-                sf_before = self._engine.evaluate_multipv(fen_before, depth=11, multipv=1, elo=None)
+                sf_before = self._engine.evaluate_multipv(
+                    fen_before, depth=11, multipv=1, elo=None, movetime_ms=400
+                )
                 board.push(mv)
                 if sf_before.get("ok"):
                     best_cp = self._stm_to_cp(sf_before)
                     max_advantage_cp = max(max_advantage_cp, best_cp)
                     if uci == sf_before["best_uci"] or board.is_checkmate():
                         loss = 0.0
+                    elif board.is_game_over():
+                        # Пат, повторение, нехватка материала -> ничья (0 cp)
+                        loss = float(max(0, min(1000, best_cp)))
                     else:
-                        sf_after = self._engine.evaluate_multipv(board.fen(), depth=11, multipv=1, elo=None)
-                        after_cp = -self._stm_to_cp(sf_after) if sf_after.get("ok") else best_cp
+                        sf_after = self._engine.evaluate_multipv(
+                            board.fen(), depth=11, multipv=1, elo=None, movetime_ms=400
+                        )
+                        after_cp = (
+                            -self._stm_to_cp(sf_after) if sf_after.get("ok") else best_cp
+                        )
                         loss = float(max(0, min(1000, best_cp - after_cp)))
 
                     # Исключаем берсерк (< 10 сек) из ACPL согласно PROJECT_RULES §32
