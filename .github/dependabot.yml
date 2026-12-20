@@ -1,0 +1,38 @@
+# File: .github/dependabot.yml
+# Version: v1.0
+# Date: 2026-12-20
+#
+# Автообновление зависимостей.
+# PR от Dependabot проходят те же проверки (build-apk, CodeQL),
+# но НЕ получают доступ к секретам (триггер pull_request, не pull_request_target).
+
+version: 2
+updates:
+  - package-ecosystem: "gradle"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "04:00"
+      timezone: "Etc/UTC"
+    open-pull-requests-limit: 5
+    groups:
+      gradle-minor-patch:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
+
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "04:30"
+      timezone: "Etc/UTC"
+    open-pull-requests-limit: 5
+    groups:
+      github-actions:
+        patterns:
+          - "*"
