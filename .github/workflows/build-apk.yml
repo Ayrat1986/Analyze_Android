@@ -14,16 +14,16 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '17' # если Gradle/AGP попросит новее — поменяйте на '21'
 
       - name: Set up Python (for Chaquopy)
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: '3.11' # сверьте с версией Python в блоке chaquopy (3.10 / 3.12 / 3.13)
 
@@ -31,7 +31,7 @@ jobs:
         run: chmod +x ./gradlew
 
       - name: Setup Gradle cache
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@v6
 
       - name: Restore PC debug.keystore
         env:
@@ -47,7 +47,7 @@ jobs:
         run: ./gradlew assembleDebug --no-daemon
 
       - name: Upload APK artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: Analyze_Android-debug-apk
           path: app/build/outputs/apk/**/debug/*.apk
