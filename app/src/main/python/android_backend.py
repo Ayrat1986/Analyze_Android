@@ -1,6 +1,6 @@
-# File: d:\Analyze_Android\app\src\main\python\android_backend.py
-# Version: v1.3
-# Date: 2026-12-19
+# File: app/src/main/python/android_backend.py
+# Version: v1.4
+# Date: 2026-12-20
 
 from contextlib import closing
 from datetime import datetime
@@ -20,11 +20,14 @@ import app as desktop_app
 _API_INSTANCE: desktop_app.DesktopAPI | None = None
 _BASE_PATH: Path | None = None
 _DB_LOCK = RLock()
+_GITHUB_TOKEN_OVERRIDE: str | None = None
 _NO_DB_METHODS = {
     "analyze_position",
     "evaluate_trainer_step",
     "sparring_engine_move",
     "set_compact_mode",
+    "set_github_token",
+    "get_github_token_status",
 }
 
 
@@ -117,7 +120,41 @@ def _safe_warmup(engine: Any) -> None:
         _log_sync(f"stockfish warmup warning: {exc}")
 
 
-def init_backend(files_dir: str, stockfish_so_path: str) -> None:
+def _set_github_token_override(token: str) -> None:
+    global _GITHUB_TOKEN_OVERRIDE
+    cleaned = (token or "").strip()
+    _GITHUB_TOKEN_OVERRIDE = cleaned or None
+
+
+def set_github_token(token: str) -> dict[str, Any]:
+    """Устанавливает токен GitHub в памяти процесса (из SecurePrefs через Kotlin-мост)."""
+    _set_github_token_override(token or "")
+    has = bool(_GITHUB_TOKEN_OVERRIDE)
+    _log_sync(f"set_github_token: has_token={has}")
+    return {"ok": True, "has_token": has}
+
+
+def get_github_token_status() -> dict[str, Any]:
+    """Возвращает статус токена без раскрытия значения."""
+    if _GITHUB_TOKEN_OVERRIDE:
+        return {"has_token": True, "source": "secure"}
+    if _BASE_PATH is not None:
+        cfg_path = _BASE_PATH / "data" / "config.json"
+        if cfg_path.exists():
+            try:
+                cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+                if str(cfg.get("github_token", "")).strip():
+                    return {"has_token": True, "source": "config"}
+            except Exception:
+                pass
+    return {"has_token": False, "source": "none"}
+
+
+def init_backend(
+    files_dir: str,
+    stockfish_so_path: str,
+    github_token: str = "",
+) -> None:
     global _API_INSTANCE, _BASE_PATH
     base = Path(files_dir)
     _BASE_PATH = base
@@ -135,9 +172,15 @@ def init_backend(files_dir: str, stockfish_so_path: str) -> None:
 
     _API_INSTANCE.run_pipeline_async = _run_android_pipeline  # type: ignore
 
+    if github_token:
+        _set_github_token_override(github_token)
+
     db_size = desktop_app.DB_PATH.stat().st_size if desktop_app.DB_PATH.exists() else -1
     _log_sync(
-        f"init_backend: v1.3 base={base} db_size={db_size} sf_exists={sf_file.exists()}"
+        "init_backend: v1.4 "
+        f"base={base} db_size={db_size} "
+        f"sf_exists={sf_file.exists()} "
+        f"has_token={bool(_GITHUB_TOKEN_OVERRIDE)}"
     )
 
 
@@ -155,6 +198,9 @@ def _load_github_config() -> dict[str, str]:
                 token = str(cfg.get("github_token", token)).strip()
             except Exception as exc:
                 _log_sync(f"config.json read warning: {exc}")
+    # Приоритет — токен из зашифрованного хранилища (передан Kotlin-мостом).
+    if _GITHUB_TOKEN_OVERRIDE:
+        token = _GITHUB_TOKEN_OVERRIDE
     return {"repo": repo, "branch": branch, "token": token}
 
 
@@ -443,7 +489,10 @@ def _sync_db_from_github() -> tuple[bool, bool, str]:
     tmp_db = db_path.with_suffix(".db.new")
     tmp_db.unlink(missing_ok=True)
 
-    _log_sync(f"sync START: repo={cfg['repo']} branch={cfg['branch']} has_token={bool(cfg['token'])}")
+    _log_sync(
+        f"sync START: repo={cfg['repo']} branch={cfg['branch']} "
+        f"has_token={bool(cfg['token'])}"
+    )
 
     # 1. Под блокировкой сохраняем локальный прогресс тренажёра и спарринги
     prog_cols: list[str] = []
@@ -477,7 +526,8 @@ def _sync_db_from_github() -> tuple[bool, bool, str]:
                     except Exception:
                         pass
                 _log_sync(
-                    f"backup ok: old_games={old_games_cnt} progress={len(saved_progress)} sparring={len(saved_sparring)}"
+                    f"backup ok: old_games={old_games_cnt} "
+                    f"progress={len(saved_progress)} sparring={len(saved_sparring)}"
                 )
             except Exception as exc:
                 _log_sync(f"backup warning: {exc}")
@@ -578,12 +628,27 @@ def _run_android_pipeline() -> dict[str, Any]:
 def dispatch(method: str, args_json: str) -> str:
     if _API_INSTANCE is None:
         return json.dumps({"error": "Backend not initialized"}, ensure_ascii=False)
+
     if method in ("sync_github_now", "rebuild_snapshots", "run_pipeline_async"):
         _log_sync(f"dispatch: {method}")
+
     if method == "sync_github_now":
         return json.dumps(sync_github_now(), ensure_ascii=False)
+
     if method == "rebuild_snapshots":
         return json.dumps(rebuild_snapshots(), ensure_ascii=False)
+
+    if method == "set_github_token":
+        try:
+            args = json.loads(args_json) if args_json else []
+            tok = str(args[0]) if args else ""
+        except Exception:
+            tok = ""
+        return json.dumps(set_github_token(tok), ensure_ascii=False)
+
+    if method == "get_github_token_status":
+        return json.dumps(get_github_token_status(), ensure_ascii=False)
+
     try:
         args = json.loads(args_json) if args_json else []
         fn = getattr(_API_INSTANCE, method, None)
