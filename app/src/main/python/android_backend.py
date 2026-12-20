@@ -1,10 +1,15 @@
 # File: app/src/main/python/android_backend.py
-# Version: v1.4
+# Version: v1.5
 # Date: 2026-12-20
+# Изменения v1.5:
+#  - Валидация github_repo / github_branch (защита от path/query инъекций).
+#  - Санитизация токена (только [A-Za-z0-9_], без CR/LF/пробелов).
+#  - Блокировка редиректов на недоверенные хосты при скачивании chess.db.
 
 from contextlib import closing
 from datetime import datetime
 import json
+import re
 import shutil
 import sqlite3
 import sys
@@ -12,6 +17,7 @@ from threading import RLock, Thread
 import time
 import traceback
 import urllib.request
+from urllib.parse import urlparse
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +27,13 @@ _API_INSTANCE: desktop_app.DesktopAPI | None = None
 _BASE_PATH: Path | None = None
 _DB_LOCK = RLock()
 _GITHUB_TOKEN_OVERRIDE: str | None = None
+
+_ALLOWED_DOWNLOAD_HOST = "raw.githubusercontent.com"
+_REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,38}/[A-Za-z0-9_.-]{1,100}$")
+_BRANCH_RE = re.compile(r"^[A-Za-z0-9._/-]{1,100}$")
+_DEFAULT_REPO = "Ayrat1986/Analyze"
+_DEFAULT_BRANCH = "main"
+
 _NO_DB_METHODS = {
     "analyze_position",
     "evaluate_trainer_step",
@@ -62,6 +75,42 @@ def _get_build_ui_data() -> Any:
 
 def _quote_cols(cols: list[str]) -> str:
     return ", ".join(f'"{c}"' for c in cols)
+
+
+def _sanitize_token(token: str) -> str:
+    cleaned = (token or "").strip()
+    if not cleaned or len(cleaned) > 255:
+        return ""
+    if not all(ch.isalnum() or ch == "_" for ch in cleaned):
+        return ""
+    return cleaned
+
+
+def _sanitize_repo_branch(repo: str, branch: str) -> tuple[str, str]:
+    r = (repo or "").strip()
+    b = (branch or "").strip()
+
+    repo_ok = (
+        bool(_REPO_RE.match(r))
+        and ".." not in r
+        and r.count("/") == 1
+    )
+    if not repo_ok:
+        _log_sync(f"github_repo invalid ({r!r}), fallback to {_DEFAULT_REPO}")
+        r = _DEFAULT_REPO
+
+    branch_ok = (
+        bool(_BRANCH_RE.match(b))
+        and ".." not in b
+        and not b.startswith("/")
+        and not b.endswith("/")
+        and "//" not in b
+    )
+    if not branch_ok:
+        _log_sync(f"github_branch invalid ({b!r}), fallback to {_DEFAULT_BRANCH}")
+        b = _DEFAULT_BRANCH
+
+    return r, b
 
 
 def _backup_ui_snapshots_if_mismatch(db_path: Path) -> bool:
@@ -122,7 +171,9 @@ def _safe_warmup(engine: Any) -> None:
 
 def _set_github_token_override(token: str) -> None:
     global _GITHUB_TOKEN_OVERRIDE
-    cleaned = (token or "").strip()
+    cleaned = _sanitize_token(token)
+    if (token or "").strip() and not cleaned:
+        _log_sync("set_github_token: token rejected by sanitizer (invalid chars)")
     _GITHUB_TOKEN_OVERRIDE = cleaned or None
 
 
@@ -143,7 +194,7 @@ def get_github_token_status() -> dict[str, Any]:
         if cfg_path.exists():
             try:
                 cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
-                if str(cfg.get("github_token", "")).strip():
+                if _sanitize_token(str(cfg.get("github_token", ""))):
                     return {"has_token": True, "source": "config"}
             except Exception:
                 pass
@@ -177,7 +228,7 @@ def init_backend(
 
     db_size = desktop_app.DB_PATH.stat().st_size if desktop_app.DB_PATH.exists() else -1
     _log_sync(
-        "init_backend: v1.4 "
+        "init_backend: v1.5 "
         f"base={base} db_size={db_size} "
         f"sf_exists={sf_file.exists()} "
         f"has_token={bool(_GITHUB_TOKEN_OVERRIDE)}"
@@ -185,8 +236,8 @@ def init_backend(
 
 
 def _load_github_config() -> dict[str, str]:
-    repo = "Ayrat1986/Analyze"
-    branch = "main"
+    repo = _DEFAULT_REPO
+    branch = _DEFAULT_BRANCH
     token = ""
     if _BASE_PATH is not None:
         cfg_path = _BASE_PATH / "data" / "config.json"
@@ -198,9 +249,15 @@ def _load_github_config() -> dict[str, str]:
                 token = str(cfg.get("github_token", token)).strip()
             except Exception as exc:
                 _log_sync(f"config.json read warning: {exc}")
+
+    repo, branch = _sanitize_repo_branch(repo, branch)
+
     # Приоритет — токен из зашифрованного хранилища (передан Kotlin-мостом).
     if _GITHUB_TOKEN_OVERRIDE:
         token = _GITHUB_TOKEN_OVERRIDE
+    else:
+        token = _sanitize_token(token)
+
     return {"repo": repo, "branch": branch, "token": token}
 
 
@@ -363,6 +420,12 @@ def _download_url_to_file(url: str, dest: Path, token: str) -> tuple[bool, int, 
             if status != 200:
                 return False, 0, f"GitHub вернул HTTP {status}"
 
+            final_url = conn.getURL()
+            final_host = str(final_url.getHost() or "")
+            final_proto = str(final_url.getProtocol() or "")
+            if final_proto != "https" or final_host != _ALLOWED_DOWNLOAD_HOST:
+                return False, 0, f"Заблокирован редирект на недоверенный хост: {final_proto}://{final_host}"
+
             cl_raw = conn.getHeaderField("Content-Length")
             expected_len = int(cl_raw) if (cl_raw and str(cl_raw).strip().isdigit()) else -1
 
@@ -424,6 +487,9 @@ def _download_url_to_file(url: str, dest: Path, token: str) -> tuple[bool, int, 
         with urllib.request.urlopen(req, timeout=45) as resp:
             if resp.status != 200:
                 return False, 0, f"GitHub вернул HTTP {resp.status}"
+            final = urlparse(resp.geturl())
+            if final.scheme != "https" or final.hostname != _ALLOWED_DOWNLOAD_HOST:
+                return False, 0, f"Заблокирован редирект на недоверенный хост: {final.scheme}://{final.hostname}"
             with open(dest, "wb") as f:
                 shutil.copyfileobj(resp, f)
         total = dest.stat().st_size if dest.exists() else 0
