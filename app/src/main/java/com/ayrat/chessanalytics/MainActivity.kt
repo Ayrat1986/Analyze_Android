@@ -1,6 +1,6 @@
-// File: D:\Analyze_Android\app\src\main\java\com\ayrat\chessanalytics\MainActivity.kt
-// Version: v1.1
-// Date: 2026-12-17
+// File: app/src/main/java/com/ayrat/chessanalytics/MainActivity.kt
+// Version: v1.2
+// Date: 2026-12-20
 
 package com.ayrat.chessanalytics
 
@@ -12,17 +12,15 @@ import android.webkit.ConsoleMessage
 import android.webkit.JavascriptInterface
 import android.webkit.JsResult
 import android.webkit.WebChromeClient
-import android.webkit.WebResourceRequest
-import android.webkit.WebResourceResponse
-import android.webkit.WebSettings
 import android.webkit.WebView
-import android.webkit.WebViewClient
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.webkit.WebViewAssetLoader
+import com.ayrat.chessanalytics.security.SecurePrefs
+import com.ayrat.chessanalytics.security.WebViewSecurity
 import com.chaquo.python.PyObject
 import com.chaquo.python.Python
 import com.chaquo.python.android.AndroidPlatform
@@ -36,6 +34,8 @@ class MainActivity : AppCompatActivity() {
     companion object {
         private const val TAG = "ChessAnalytics"
         private const val WEB_TAG = "ChessWebConsole"
+        private const val APP_HOST = "appassets.androidplatform.net"
+        private const val APP_INDEX_URL = "https://$APP_HOST/assets/ui/index.html"
         private val LOGGED_METHODS = setOf(
             "sync_github_now",
             "rebuild_snapshots",
@@ -45,6 +45,7 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var webView: WebView
     private lateinit var pyModule: PyObject
+    private lateinit var securePrefs: SecurePrefs
     private val executor = Executors.newCachedThreadPool()
 
     // Экспорт и импорт базы chess.db через системный проводник Android
@@ -78,6 +79,13 @@ class MainActivity : AppCompatActivity() {
                     contentResolver.openInputStream(uri)?.use { inp ->
                         FileOutputStream(dbFile).use { out -> inp.copyTo(out) }
                     }
+
+                    // Проверка, что это действительно SQLite-файл, а не подмена.
+                    if (!isSqliteFile(dbFile)) {
+                        dbFile.delete()
+                        throw IllegalStateException("Файл не является базой SQLite")
+                    }
+
                     val raw = pyModule.callAttr("dispatch", "rebuild_snapshots", "[]").toString()
                     Log.i(TAG, "import rebuild_snapshots -> $raw")
                     runOnUiThread {
@@ -102,6 +110,8 @@ class MainActivity : AppCompatActivity() {
         window.statusBarColor = 0xFF161512.toInt()
         window.navigationBarColor = 0xFF1E1C19.toInt()
 
+        securePrefs = SecurePrefs(this)
+
         prepareFilesFromAssets()
 
         if (!Python.isStarted()) {
@@ -111,10 +121,19 @@ class MainActivity : AppCompatActivity() {
         pyModule = py.getModule("android_backend")
 
         val sfPath = File(applicationInfo.nativeLibraryDir, "libstockfish.so").absolutePath
-        Log.i(TAG, "onCreate: init_backend filesDir=${filesDir.absolutePath} sfPath=$sfPath")
-        pyModule.callAttr("init_backend", filesDir.absolutePath, sfPath)
+        val token = securePrefs.getGitHubToken().orEmpty()
+        Log.i(
+            TAG,
+            "onCreate: init_backend filesDir=${filesDir.absolutePath} " +
+                "sfPath=$sfPath hasToken=${token.isNotEmpty()}"
+        )
+        pyModule.callAttr("init_backend", filesDir.absolutePath, sfPath, token)
 
-        WebView.setWebContentsDebuggingEnabled(true)
+        // Отладка WebView — только в debug-сборке.
+        if (BuildConfig.DEBUG) {
+            WebView.setWebContentsDebuggingEnabled(true)
+        }
+
         webView = WebView(this)
         setContentView(webView)
 
@@ -122,13 +141,12 @@ class MainActivity : AppCompatActivity() {
             .addPathHandler("/assets/", WebViewAssetLoader.AssetsPathHandler(this))
             .build()
 
-        webView.settings.apply {
-            javaScriptEnabled = true
-            domStorageEnabled = true
-            allowFileAccess = true
-            cacheMode = WebSettings.LOAD_NO_CACHE
-            mediaPlaybackRequiresUserGesture = false
-        }
+        WebViewSecurity.harden(
+            webView = webView,
+            assetLoader = assetLoader,
+            allowedHosts = setOf(APP_HOST)
+        )
+
         webView.clearCache(true)
 
         webView.webChromeClient = object : WebChromeClient() {
@@ -175,7 +193,8 @@ class MainActivity : AppCompatActivity() {
 
             override fun onConsoleMessage(consoleMessage: ConsoleMessage?): Boolean {
                 if (consoleMessage != null) {
-                    val msg = "${consoleMessage.message()} (${consoleMessage.sourceId()}:${consoleMessage.lineNumber()})"
+                    val msg =
+                        "${consoleMessage.message()} (${consoleMessage.sourceId()}:${consoleMessage.lineNumber()})"
                     when (consoleMessage.messageLevel()) {
                         ConsoleMessage.MessageLevel.ERROR -> Log.e(WEB_TAG, msg)
                         ConsoleMessage.MessageLevel.WARNING -> Log.w(WEB_TAG, msg)
@@ -186,21 +205,14 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        webView.webViewClient = object : WebViewClient() {
-            override fun shouldInterceptRequest(
-                view: WebView,
-                request: WebResourceRequest
-            ): WebResourceResponse? {
-                return assetLoader.shouldInterceptRequest(request.url)
-            }
-        }
-
         webView.addJavascriptInterface(AndroidBridge(), "AndroidBridge")
-        webView.loadUrl("https://appassets.androidplatform.net/assets/ui/index.html")
+        webView.loadUrl(APP_INDEX_URL)
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
-                webView.evaluateJavascript("window.__handleAndroidBack && window.__handleAndroidBack()") { handled ->
+                webView.evaluateJavascript(
+                    "window.__handleAndroidBack && window.__handleAndroidBack()"
+                ) { handled ->
                     if (handled != "true") {
                         isEnabled = false
                         onBackPressedDispatcher.onBackPressed()
@@ -211,17 +223,23 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun prepareFilesFromAssets() {
-        // 1. Базу данных копируем только при первом запуске, чтобы не затирать обновления и прогресс
+        // 1. Базу данных копируем только при первом запуске,
+        //    чтобы не затирать обновления и прогресс.
         val targetDb = File(filesDir, "data/chess.db")
         if (!targetDb.exists()) {
             copyAssetFile("data/chess.db", targetDb)
         }
-        // 2. Python-скрипты пайплайна копируем актуальные
+        // 2. Python-скрипты пайплайна копируем актуальные.
         copyAssetDir("py_project", filesDir)
     }
 
     private fun copyAssetDir(assetPath: String, destDir: File) {
-        val entries = assets.list(assetPath) ?: return
+        val entries = try {
+            assets.list(assetPath) ?: return
+        } catch (e: Exception) {
+            Log.w(TAG, "copyAssetDir list failed: $assetPath", e)
+            return
+        }
         if (entries.isEmpty()) {
             copyAssetFile(assetPath, destDir)
             return
@@ -238,8 +256,21 @@ class MainActivity : AppCompatActivity() {
             assets.open(assetPath).use { inp ->
                 FileOutputStream(outFile).use { out -> inp.copyTo(out) }
             }
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.w(TAG, "copyAssetFile failed: $assetPath -> ${outFile.absolutePath}", e)
         }
+    }
+
+    /** Проверка magic-заголовка SQLite: первые 16 байт "SQLite format 3\0". */
+    private fun isSqliteFile(file: File): Boolean {
+        if (!file.exists() || file.length() < 16) return false
+        val header = ByteArray(16)
+        file.inputStream().use { inp ->
+            val read = inp.read(header)
+            if (read < 16) return false
+        }
+        val expected = "SQLite format 3\u0000".toByteArray(Charsets.US_ASCII)
+        return header.contentEquals(expected)
     }
 
     inner class AndroidBridge {
@@ -278,6 +309,39 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun importDatabase() {
             runOnUiThread { importDbLauncher.launch(arrayOf("*/*")) }
+        }
+
+        /** Сохранить токен GitHub в зашифрованном хранилище и передать в Python. */
+        @JavascriptInterface
+        fun saveGitHubToken(token: String) {
+            val clean = token.trim()
+            executor.execute {
+                try {
+                    if (clean.isEmpty()) {
+                        securePrefs.clear()
+                    } else {
+                        securePrefs.setGitHubToken(clean)
+                    }
+                    pyModule.callAttr("set_github_token", clean).toString()
+                } catch (e: Exception) {
+                    Log.e(TAG, "saveGitHubToken error", e)
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun hasGitHubToken(): Boolean = securePrefs.hasGitHubToken()
+
+        @JavascriptInterface
+        fun clearGitHubToken() {
+            executor.execute {
+                try {
+                    securePrefs.clear()
+                    pyModule.callAttr("set_github_token", "").toString()
+                } catch (e: Exception) {
+                    Log.e(TAG, "clearGitHubToken error", e)
+                }
+            }
         }
     }
 
