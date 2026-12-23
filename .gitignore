@@ -1,6 +1,6 @@
 # File: .gitignore
-# Version: v1.0
-# Date: 2026-12-17
+# Version: v1.1
+# Date: 2026-12-21
 
 # Локальные настройки Android SDK и IDE
 local.properties
@@ -31,6 +31,57 @@ desktop.ini
 *.jks
 *.keystore
 
+
+
+# --- Секреты и локальная конфигурация ---
+local.properties
+*.keystore
+*.jks
+*.p12
+*.pfx
+keystore.properties
+.env
+.env.*
+app/src/main/assets/data/config.json
+data/config.json
+
+# --- Android / Gradle ---
+.gradle/
+build/
+app/build/
+captures/
+.externalNativeBuild/
+.cxx/
+*.apk
+*.aab
+*.ap_
+*.dex
+*.class
+*.iml
+.idea/
+*.hprof
+
+# --- Python / Chaquopy ---
+__pycache__/
+*.py[cod]
+*$py.class
+*.so  # нативные .so собираются отдельно; если libstockfish.so лежит в assets/jniLibs — раскомментируй/уточни
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+venv/
+.venv/
+
+# --- Логи и временные файлы ---
+*.log
+sync_debug.log
+*.db.new
+*-wal
+*-shm
+.DS_Store
+Thumbs.db
+
 # ВАЖНО:
 # НЕ игнорируем app/src/main/jniLibs/arm64-v8a/libstockfish.so
 # и gradle/wrapper/gradle-wrapper.jar — они нужны для сборки APK в CI.
+# Важно про *.so: если libstockfish.so уже лежит в app/src/main/jniLibs/arm64-v8a/ и должен версионироваться — закомментируй строку *.so или добавь исключение !app/src/main/jniLibs/**/*.so. Проверь, что именно лежит в репо.
