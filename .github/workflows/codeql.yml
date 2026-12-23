@@ -1,12 +1,9 @@
 # File: .github/workflows/codeql.yml
-# Version: v1.0
-# Date: 2026-12-20
+# Version: v1.1
+# Date: 2026-12-23
 #
-# CodeQL для Kotlin/Java и Python.
-# Безопасность:
-#  - Триггер pull_request запускается без секретов (read-only GITHUB_TOKEN для форков).
-#  - pull_request_target НЕ используется.
-#  - permissions: contents: read + security-events: write (нужно только для загрузки SARIF).
+# Изменения v1.1:
+#  - java-kotlin переведён на build-mode: manual с явной командой сборки.
 
 name: "CodeQL"
 
@@ -39,7 +36,7 @@ jobs:
       matrix:
         include:
           - language: java-kotlin
-            build-mode: autobuild
+            build-mode: manual   # <-- изменено
           - language: python
             build-mode: none
 
@@ -66,11 +63,11 @@ jobs:
           languages: ${{ matrix.language }}
           build-mode: ${{ matrix.build-mode }}
 
-      - name: Build Kotlin/Java
+      - name: Build Kotlin/Java (manual)
         if: matrix.language == 'java-kotlin'
         run: |
           chmod +x ./gradlew
-          ./gradlew assembleDebug --no-daemon --stacktrace
+          ./gradlew assembleDebug --no-daemon --no-build-cache --stacktrace
 
       - name: Perform CodeQL Analysis
         uses: github/codeql-action/analyze@v3
