@@ -1,11 +1,10 @@
 # File: app/src/main/python/android_backend.py
-# Version: v1.5
-# Date: 2026-12-20
-# Изменения v1.5:
-#  - Валидация github_repo / github_branch (защита от path/query инъекций).
-#  - Санитизация токена (только [A-Za-z0-9_], без CR/LF/пробелов).
-#  - Блокировка редиректов на недоверенные хосты при скачивании chess.db.
-
+# Version: v1.6
+# Date: 2026-12-30
+# Изменения v1.6:
+#  - Добавлена функция trigger_user_pipeline для запуска workflow_dispatch
+#    из приложения (тестовый режим: токен хранится в SecurePrefs).
+#  - dispatch() научился обрабатывать метод "trigger_user_pipeline".
 from contextlib import closing
 from datetime import datetime
 import json
@@ -17,6 +16,7 @@ from threading import RLock, Thread
 import time
 import traceback
 import urllib.request
+import urllib.error
 from urllib.parse import urlparse
 from pathlib import Path
 from typing import Any
@@ -27,13 +27,11 @@ _API_INSTANCE: desktop_app.DesktopAPI | None = None
 _BASE_PATH: Path | None = None
 _DB_LOCK = RLock()
 _GITHUB_TOKEN_OVERRIDE: str | None = None
-
 _ALLOWED_DOWNLOAD_HOST = "raw.githubusercontent.com"
 _REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,38}/[A-Za-z0-9_.-]{1,100}$")
 _BRANCH_RE = re.compile(r"^[A-Za-z0-9._/-]{1,100}$")
 _DEFAULT_REPO = "Ayrat1986/Analyze"
 _DEFAULT_BRANCH = "main"
-
 _NO_DB_METHODS = {
     "analyze_position",
     "evaluate_trainer_step",
@@ -41,6 +39,7 @@ _NO_DB_METHODS = {
     "set_compact_mode",
     "set_github_token",
     "get_github_token_status",
+    "trigger_user_pipeline",
 }
 
 
@@ -89,7 +88,6 @@ def _sanitize_token(token: str) -> str:
 def _sanitize_repo_branch(repo: str, branch: str) -> tuple[str, str]:
     r = (repo or "").strip()
     b = (branch or "").strip()
-
     repo_ok = (
         bool(_REPO_RE.match(r))
         and ".." not in r
@@ -98,7 +96,6 @@ def _sanitize_repo_branch(repo: str, branch: str) -> tuple[str, str]:
     if not repo_ok:
         _log_sync(f"github_repo invalid ({r!r}), fallback to {_DEFAULT_REPO}")
         r = _DEFAULT_REPO
-
     branch_ok = (
         bool(_BRANCH_RE.match(b))
         and ".." not in b
@@ -109,12 +106,10 @@ def _sanitize_repo_branch(repo: str, branch: str) -> tuple[str, str]:
     if not branch_ok:
         _log_sync(f"github_branch invalid ({b!r}), fallback to {_DEFAULT_BRANCH}")
         b = _DEFAULT_BRANCH
-
     return r, b
 
 
 def _backup_ui_snapshots_if_mismatch(db_path: Path) -> bool:
-    """Переименовывает ui_snapshots в _ui_snapshots_bak при несовпадении схемы (с возможностью отката)."""
     with closing(sqlite3.connect(str(db_path))) as conn:
         info = conn.execute("PRAGMA table_info(ui_snapshots)").fetchall()
         if not info:
@@ -122,7 +117,9 @@ def _backup_ui_snapshots_if_mismatch(db_path: Path) -> bool:
         cols = {str(r[1]) for r in info}
         required = {"snapshot_key", "json_payload", "updated_at"}
         has_extra_notnull = any(
-            str(r[1]) not in required and int(r[3]) == 1 and r[4] is None
+            str(r[1]) not in required
+            and int(r[3]) == 1
+            and r[4] is None
             for r in info
         )
         if not required.issubset(cols) or has_extra_notnull:
@@ -178,7 +175,6 @@ def _set_github_token_override(token: str) -> None:
 
 
 def set_github_token(token: str) -> dict[str, Any]:
-    """Устанавливает токен GitHub в памяти процесса (из SecurePrefs через Kotlin-мост)."""
     _set_github_token_override(token or "")
     has = bool(_GITHUB_TOKEN_OVERRIDE)
     _log_sync(f"set_github_token: has_token={has}")
@@ -186,7 +182,6 @@ def set_github_token(token: str) -> dict[str, Any]:
 
 
 def get_github_token_status() -> dict[str, Any]:
-    """Возвращает статус токена без раскрытия значения."""
     if _GITHUB_TOKEN_OVERRIDE:
         return {"has_token": True, "source": "secure"}
     if _BASE_PATH is not None:
@@ -210,25 +205,20 @@ def init_backend(
     base = Path(files_dir)
     _BASE_PATH = base
     _ensure_src_paths()
-
     desktop_app.BASE_DIR = base
     desktop_app.DB_PATH = base / "data" / "chess.db"
     desktop_app.CONFIG_PATH = base / "data" / "config.json"
-
     _API_INSTANCE = desktop_app.DesktopAPI()
     sf_file = Path(stockfish_so_path)
     if sf_file.exists():
         _API_INSTANCE._engine._find_exe = lambda: sf_file  # type: ignore
-        Thread(target=_safe_warmup, args=(_API_INSTANCE._engine,), daemon=True).start()
-
+    Thread(target=_safe_warmup, args=(_API_INSTANCE._engine,), daemon=True).start()
     _API_INSTANCE.run_pipeline_async = _run_android_pipeline  # type: ignore
-
     if github_token:
         _set_github_token_override(github_token)
-
     db_size = desktop_app.DB_PATH.stat().st_size if desktop_app.DB_PATH.exists() else -1
     _log_sync(
-        "init_backend: v1.5 "
+        "init_backend: v1.6 "
         f"base={base} db_size={db_size} "
         f"sf_exists={sf_file.exists()} "
         f"has_token={bool(_GITHUB_TOKEN_OVERRIDE)}"
@@ -249,15 +239,11 @@ def _load_github_config() -> dict[str, str]:
                 token = str(cfg.get("github_token", token)).strip()
             except Exception as exc:
                 _log_sync(f"config.json read warning: {exc}")
-
     repo, branch = _sanitize_repo_branch(repo, branch)
-
-    # Приоритет — токен из зашифрованного хранилища (передан Kotlin-мостом).
     if _GITHUB_TOKEN_OVERRIDE:
         token = _GITHUB_TOKEN_OVERRIDE
     else:
         token = _sanitize_token(token)
-
     return {"repo": repo, "branch": branch, "token": token}
 
 
@@ -265,7 +251,8 @@ def _backup_local_table(
     conn: sqlite3.Connection, table: str
 ) -> tuple[list[str], list[tuple[Any, ...]]]:
     exists = conn.execute(
-        "SELECT name FROM sqlite_master WHERE type='table' AND name=?", (table,)
+        "SELECT name FROM sqlite_master WHERE type='table' AND name=?",
+        (table,),
     ).fetchone()
     if not exists:
         return [], []
@@ -328,7 +315,6 @@ def _restore_trainer_progress(
     set_clause = ", ".join(f'"{c}" = ?' for c in common_cols)
     to_insert: list[tuple[Any, ...]] = []
     to_update: list[tuple[Any, ...]] = []
-
     for k, vals in best_by_key.items():
         if k not in existing_map:
             to_insert.append(vals)
@@ -336,7 +322,6 @@ def _restore_trainer_progress(
             eid, evals = existing_map[k]
             if row_freshness(vals) > row_freshness(evals):
                 to_update.append((*vals, eid))
-
     if to_insert:
         conn.executemany(
             f"INSERT INTO trainer_progress ({_quote_cols(common_cols)}) VALUES ({placeholders})",
@@ -360,9 +345,7 @@ def _restore_sparring_games(
         return
     common_cols = [c for _, c in common_pairs]
     c_idx = {c: pos for pos, c in enumerate(common_cols)}
-    key_cols = [
-        c for c in ("played_at", "stockfish_elo", "mode", "user_color", "pgn") if c in c_idx
-    ]
+    key_cols = [c for c in ("played_at", "stockfish_elo", "mode", "user_color", "pgn") if c in c_idx]
     if not key_cols:
         key_cols = common_cols
 
@@ -381,7 +364,6 @@ def _restore_sparring_games(
         if k not in existing_keys:
             existing_keys.add(k)
             to_insert.append(vals)
-
     if to_insert:
         conn.executemany(
             f"INSERT INTO sparring_games ({_quote_cols(common_cols)}) VALUES ({placeholders})",
@@ -390,12 +372,10 @@ def _restore_sparring_games(
 
 
 def _download_url_to_file(url: str, dest: Path, token: str) -> tuple[bool, int, str]:
-    # На Android используем системный Java HttpURLConnection (родное хранилище SSL-сертификатов)
     try:
         from java import jarray, jbyte  # type: ignore
         from java.io import FileOutputStream  # type: ignore
         from java.net import URL  # type: ignore
-
         use_java = True
     except ImportError:
         use_java = False
@@ -415,20 +395,16 @@ def _download_url_to_file(url: str, dest: Path, token: str) -> tuple[bool, int, 
             conn.setRequestProperty("Pragma", "no-cache")
             if token:
                 conn.setRequestProperty("Authorization", f"token {token}")
-
             status = int(conn.getResponseCode())
             if status != 200:
                 return False, 0, f"GitHub вернул HTTP {status}"
-
             final_url = conn.getURL()
             final_host = str(final_url.getHost() or "")
             final_proto = str(final_url.getProtocol() or "")
             if final_proto != "https" or final_host != _ALLOWED_DOWNLOAD_HOST:
                 return False, 0, f"Заблокирован редирект на недоверенный хост: {final_proto}://{final_host}"
-
             cl_raw = conn.getHeaderField("Content-Length")
             expected_len = int(cl_raw) if (cl_raw and str(cl_raw).strip().isdigit()) else -1
-
             inp = conn.getInputStream()
             out = FileOutputStream(str(dest))
             buf = jarray(jbyte)(65536)
@@ -442,14 +418,12 @@ def _download_url_to_file(url: str, dest: Path, token: str) -> tuple[bool, int, 
                 out.write(buf, 0, n)
                 total += n
             out.flush()
-
             if total <= 0:
                 dest.unlink(missing_ok=True)
                 return False, 0, "Скачан пустой файл (0 байт)"
             if expected_len > 0 and total != expected_len:
                 dest.unlink(missing_ok=True)
                 return False, total, f"Неполная загрузка: {total} из {expected_len} байт"
-
             return True, total, "ok (java)"
         except Exception as exc:
             dest.unlink(missing_ok=True)
@@ -472,7 +446,6 @@ def _download_url_to_file(url: str, dest: Path, token: str) -> tuple[bool, int, 
                 except Exception:
                     pass
 
-    # Запасной вариант (вне Android/Chaquopy)
     req = urllib.request.Request(
         url,
         headers={
@@ -492,11 +465,11 @@ def _download_url_to_file(url: str, dest: Path, token: str) -> tuple[bool, int, 
                 return False, 0, f"Заблокирован редирект на недоверенный хост: {final.scheme}://{final.hostname}"
             with open(dest, "wb") as f:
                 shutil.copyfileobj(resp, f)
-        total = dest.stat().st_size if dest.exists() else 0
-        if total <= 0:
-            dest.unlink(missing_ok=True)
-            return False, 0, "Скачан пустой файл (0 байт)"
-        return True, total, "ok (urllib)"
+            total = dest.stat().st_size if dest.exists() else 0
+            if total <= 0:
+                dest.unlink(missing_ok=True)
+                return False, 0, "Скачан пустой файл (0 байт)"
+            return True, total, "ok (urllib)"
     except Exception as exc:
         dest.unlink(missing_ok=True)
         _log_sync(f"download urllib error: {exc}\n{traceback.format_exc()}")
@@ -509,7 +482,6 @@ def _rebuild_snapshots_locked(db_path: Path) -> tuple[bool, float, str]:
     except Exception as exc:
         _log_sync(f"build_ui_data import ERROR: {exc}\n{traceback.format_exc()}")
         return False, 0.0, f"Модуль build_ui_data недоступен: {exc}"
-
     t0 = time.monotonic()
     had_bak = False
     try:
@@ -549,18 +521,15 @@ def _sync_db_from_github() -> tuple[bool, bool, str]:
         f"https://raw.githubusercontent.com/{cfg['repo']}/{cfg['branch']}/data/chess.db"
         f"?t={cache_bust}"
     )
-
     db_path = desktop_app.DB_PATH
     db_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_db = db_path.with_suffix(".db.new")
     tmp_db.unlink(missing_ok=True)
-
     _log_sync(
         f"sync START: repo={cfg['repo']} branch={cfg['branch']} "
         f"has_token={bool(cfg['token'])}"
     )
 
-    # 1. Под блокировкой сохраняем локальный прогресс тренажёра и спарринги
     prog_cols: list[str] = []
     saved_progress: list[tuple[Any, ...]] = []
     spar_cols: list[str] = []
@@ -586,39 +555,36 @@ def _sync_db_from_github() -> tuple[bool, bool, str]:
                     ).fetchone()
                     if ddl_row and ddl_row[0]:
                         spar_ddl = str(ddl_row[0])
-                        spar_cols, saved_sparring = _backup_local_table(old_conn, "sparring_games")
+                    spar_cols, saved_sparring = _backup_local_table(old_conn, "sparring_games")
                     try:
                         old_conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
                     except Exception:
                         pass
-                _log_sync(
-                    f"backup ok: old_games={old_games_cnt} "
-                    f"progress={len(saved_progress)} sparring={len(saved_sparring)}"
-                )
+                    _log_sync(
+                        f"backup ok: old_games={old_games_cnt} "
+                        f"progress={len(saved_progress)} sparring={len(saved_sparring)}"
+                    )
             except Exception as exc:
                 _log_sync(f"backup warning: {exc}")
 
-    # 2. Скачиваем свежую базу с GitHub (вне _DB_LOCK, UI продолжает работать)
     dl_ok, total_bytes, dl_msg = _download_url_to_file(url, tmp_db, cfg["token"])
     if not dl_ok:
         _log_sync(f"sync FAILED at download: {dl_msg}")
         return False, False, dl_msg
     _log_sync(f"download ok: {total_bytes} bytes via {dl_msg}")
 
-    # 3. Проверяем целостность скачанной базы SQLite (вне _DB_LOCK)
     try:
         with closing(sqlite3.connect(str(tmp_db))) as check_conn:
             qc = check_conn.execute("PRAGMA quick_check(1)").fetchone()
             if not qc or str(qc[0]).lower() != "ok":
                 raise sqlite3.DatabaseError(f"quick_check={qc[0] if qc else 'empty'}")
             games_cnt = int(check_conn.execute("SELECT COUNT(*) FROM games").fetchone()[0])
-        _log_sync(f"sqlite check ok: games={games_cnt}")
+            _log_sync(f"sqlite check ok: games={games_cnt}")
     except Exception as exc:
         tmp_db.unlink(missing_ok=True)
         _log_sync(f"sqlite check FAILED: {exc}\n{traceback.format_exc()}")
         return False, False, f"Скачанный файл повреждён: {exc}"
 
-    # 4–5. Атомарно заменяем базу, восстанавливаем локальные таблицы и пересчитываем витрины
     db_updated = False
     with _DB_LOCK:
         for suffix in ("-wal", "-shm"):
@@ -628,10 +594,8 @@ def _sync_db_from_github() -> tuple[bool, bool, str]:
                     wal_file.unlink()
                 except Exception as exc:
                     _log_sync(f"wal cleanup warning ({suffix}): {exc}")
-
         tmp_db.replace(db_path)
         db_updated = True
-
         try:
             with closing(sqlite3.connect(str(db_path))) as new_conn:
                 _API_INSTANCE._ensure_trainer_progress_table(new_conn)
@@ -648,18 +612,16 @@ def _sync_db_from_github() -> tuple[bool, bool, str]:
             _log_sync(f"restore local tables warning: {exc}\n{traceback.format_exc()}")
 
         ui_ok, dt_ui, ui_err = _rebuild_snapshots_locked(db_path)
-
-    if ui_ok:
-        dt_all = time.monotonic() - t_start
-        mb = total_bytes / (1024 * 1024)
-        msg = (
-            f"База ({games_cnt} партий, {mb:.1f} МБ) и витрины обновлены "
-            f"({dt_all:.1f} с, витрины {dt_ui:.1f} с)"
-        )
-        _log_sync(f"sync DONE: {msg}")
-        return True, db_updated, msg
-
-    return False, db_updated, f"База обновлена ({games_cnt} партий), но ошибка витрин: {ui_err}"
+        if ui_ok:
+            dt_all = time.monotonic() - t_start
+            mb = total_bytes / (1024 * 1024)
+            msg = (
+                f"База ({games_cnt} партий, {mb:.1f} МБ) и витрины обновлены "
+                f"({dt_all:.1f} с, витрины {dt_ui:.1f} с)"
+            )
+            _log_sync(f"sync DONE: {msg}")
+            return True, db_updated, msg
+        return False, db_updated, f"База обновлена ({games_cnt} партий), но ошибка витрин: {ui_err}"
 
 
 def sync_github_now() -> dict[str, Any]:
@@ -691,19 +653,56 @@ def _run_android_pipeline() -> dict[str, Any]:
     }
 
 
+def trigger_user_pipeline(username: str, provider: str, time_class: str) -> str:
+    """Запускает workflow_dispatch в Analyze для конкретного пользователя."""
+    cfg = _load_github_config()
+    token = cfg["token"]
+    if not token:
+        return json.dumps({"ok": False, "error": "Не задан GitHub token"}, ensure_ascii=False)
+    if not username.strip():
+        return json.dumps({"ok": False, "error": "Не указан username"}, ensure_ascii=False)
+
+    url = f"https://api.github.com/repos/{cfg['repo']}/actions/workflows/update.yml/dispatches"
+    payload = {
+        "ref": cfg["branch"],
+        "inputs": {
+            "username": username.strip(),
+            "provider": (provider or "chesscom").lower(),
+            "time_class": (time_class or "bullet").lower(),
+        },
+    }
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/vnd.github+json",
+            "Content-Type": "application/json",
+            "User-Agent": "AyratChessAnalyzer/1.0",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            if resp.status in (204, 201):
+                return json.dumps({"ok": True, "message": "Пересчёт запущен"}, ensure_ascii=False)
+            return json.dumps({"ok": False, "error": f"HTTP {resp.status}"}, ensure_ascii=False)
+    except urllib.error.HTTPError as e:
+        body = e.read().decode("utf-8", "ignore")[:200]
+        return json.dumps({"ok": False, "error": f"HTTP {e.code}: {body}"}, ensure_ascii=False)
+    except Exception as e:
+        return json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False)
+
+
 def dispatch(method: str, args_json: str) -> str:
     if _API_INSTANCE is None:
         return json.dumps({"error": "Backend not initialized"}, ensure_ascii=False)
-
-    if method in ("sync_github_now", "rebuild_snapshots", "run_pipeline_async"):
+    if method in ("sync_github_now", "rebuild_snapshots", "run_pipeline_async", "trigger_user_pipeline"):
         _log_sync(f"dispatch: {method}")
-
     if method == "sync_github_now":
         return json.dumps(sync_github_now(), ensure_ascii=False)
-
     if method == "rebuild_snapshots":
         return json.dumps(rebuild_snapshots(), ensure_ascii=False)
-
     if method == "set_github_token":
         try:
             args = json.loads(args_json) if args_json else []
@@ -711,9 +710,22 @@ def dispatch(method: str, args_json: str) -> str:
         except Exception:
             tok = ""
         return json.dumps(set_github_token(tok), ensure_ascii=False)
-
     if method == "get_github_token_status":
         return json.dumps(get_github_token_status(), ensure_ascii=False)
+    if method == "trigger_user_pipeline":
+        try:
+            args = json.loads(args_json) if args_json else {}
+            if isinstance(args, dict):
+                username = str(args.get("username", ""))
+                provider = str(args.get("provider", "chesscom"))
+                time_class = str(args.get("time_class", "bullet"))
+            else:
+                username = str(args[0]) if len(args) > 0 else ""
+                provider = str(args[1]) if len(args) > 1 else "chesscom"
+                time_class = str(args[2]) if len(args) > 2 else "bullet"
+        except Exception:
+            username, provider, time_class = "", "chesscom", "bullet"
+        return trigger_user_pipeline(username, provider, time_class)
 
     try:
         args = json.loads(args_json) if args_json else []
