@@ -1,10 +1,13 @@
 # File: app/src/main/python/android_backend.py
-# Version: v1.6
+# Version: v1.7
 # Date: 2026-12-30
-# Изменения v1.6:
-#  - Добавлена функция trigger_user_pipeline для запуска workflow_dispatch
-#    из приложения (тестовый режим: токен хранится в SecurePrefs).
-#  - dispatch() научился обрабатывать метод "trigger_user_pipeline".
+# Изменения v1.7:
+#  - Добавлены get_user_profile / set_user_profile (локальный профиль в data/user_profile.json).
+#  - Добавлена refresh_mobile_snapshot: скачивание data/mobile_snapshot_<tc>.json
+#    (для u1) или data/cache/u<id>/mobile_snapshot_<tc>.json (для u2+).
+#  - dispatch() обрабатывает новые методы (get_user_profile, set_user_profile,
+#    refresh_mobile_snapshot).
+#  - Сохранена логика v1.6: trigger_user_pipeline, sync_github_now, rebuild_snapshots.
 from contextlib import closing
 from datetime import datetime
 import json
@@ -40,6 +43,9 @@ _NO_DB_METHODS = {
     "set_github_token",
     "get_github_token_status",
     "trigger_user_pipeline",
+    "get_user_profile",
+    "set_user_profile",
+    "refresh_mobile_snapshot",
 }
 
 
@@ -218,7 +224,7 @@ def init_backend(
         _set_github_token_override(github_token)
     db_size = desktop_app.DB_PATH.stat().st_size if desktop_app.DB_PATH.exists() else -1
     _log_sync(
-        "init_backend: v1.6 "
+        "init_backend: v1.7 "
         f"base={base} db_size={db_size} "
         f"sf_exists={sf_file.exists()} "
         f"has_token={bool(_GITHUB_TOKEN_OVERRIDE)}"
@@ -694,11 +700,162 @@ def trigger_user_pipeline(username: str, provider: str, time_class: str) -> str:
         return json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False)
 
 
+# ============================================================
+# МУЛЬТИЮЗЕР: ПРОФИЛЬ И ЗАГРУЗКА МОБИЛЬНОГО СНАПШОТА
+# ============================================================
+
+def _profile_file() -> Path:
+    base = _BASE_PATH if _BASE_PATH is not None else Path(".")
+    return base / "data" / "user_profile.json"
+
+
+def _load_user_profile() -> dict:
+    p = _profile_file()
+    default = {"username": "", "provider": "chesscom", "time_class": "bullet"}
+    if p.exists():
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return {
+                    "username": str(data.get("username", "") or "").strip(),
+                    "provider": str(data.get("provider", "chesscom") or "chesscom").lower(),
+                    "time_class": str(data.get("time_class", "bullet") or "bullet").lower(),
+                }
+        except Exception as exc:
+            _log_sync(f"user_profile read warning: {exc}")
+    return default
+
+
+def get_user_profile() -> dict:
+    return _load_user_profile()
+
+
+def set_user_profile(username: str, provider: str = "chesscom", time_class: str = "bullet") -> dict:
+    prof = {
+        "username": (username or "").strip(),
+        "provider": (provider or "chesscom").strip().lower(),
+        "time_class": (time_class or "bullet").strip().lower(),
+    }
+    p = _profile_file()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(prof, ensure_ascii=False, indent=2), encoding="utf-8")
+    _log_sync(
+        f"set_user_profile: username={prof['username']!r} "
+        f"provider={prof['provider']} tc={prof['time_class']}"
+    )
+    return {"ok": True, **prof}
+
+
+def _find_user_id_local(username: str, provider: str) -> int | None:
+    if _BASE_PATH is None or not username:
+        return None
+    db_path = _BASE_PATH / "data" / "chess.db"
+    if not db_path.exists():
+        return None
+    try:
+        with closing(sqlite3.connect(str(db_path))) as conn:
+            row = conn.execute(
+                "SELECT id FROM users WHERE provider=? AND username=? COLLATE NOCASE",
+                ((provider or "chesscom").lower(), username.strip()),
+            ).fetchone()
+            return int(row[0]) if row else None
+    except Exception as exc:
+        _log_sync(f"_find_user_id_local warning: {exc}")
+        return None
+
+
+def refresh_mobile_snapshot(
+    username: str,
+    provider: str = "chesscom",
+    time_class: str = "bullet",
+) -> dict:
+    """Скачивает mobile_snapshot_<tc>.json с GitHub для указанного пользователя."""
+    if not username.strip():
+        return {"ok": False, "error": "Не указан username"}
+    uid = _find_user_id_local(username, provider)
+    if not uid:
+        return {
+            "ok": False,
+            "error": "Пользователь ещё не создан в БД. Сначала запустите пересчёт.",
+        }
+    tc = (time_class or "bullet").strip().lower()
+    cfg = _load_github_config()
+    if uid == 1:
+        rel = f"data/mobile_snapshot_{tc}.json"
+    else:
+        rel = f"data/cache/u{uid}/mobile_snapshot_{tc}.json"
+    cache_bust = int(time.time())
+    url = (
+        f"https://raw.githubusercontent.com/{cfg['repo']}/{cfg['branch']}/{rel}"
+        f"?t={cache_bust}"
+    )
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "AyratChessAnalyzer/1.0",
+            "Cache-Control": "no-cache, no-store, must-revalidate",
+            "Pragma": "no-cache",
+        },
+    )
+    if cfg["token"]:
+        req.add_header("Authorization", f"token {cfg['token']}")
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            if resp.status != 200:
+                return {"ok": False, "error": f"HTTP {resp.status}"}
+            final = urlparse(resp.geturl())
+            if final.scheme != "https" or final.hostname != _ALLOWED_DOWNLOAD_HOST:
+                return {
+                    "ok": False,
+                    "error": f"Заблокирован редирект на недоверенный хост: "
+                             f"{final.scheme}://{final.hostname}",
+                }
+            raw = resp.read().decode("utf-8")
+        snap = json.loads(raw)
+        return {"ok": True, "user_id": uid, "snapshot": snap}
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return {
+                "ok": False,
+                "error": "Снапшот ещё не готов (404). Подождите и повторите.",
+            }
+        return {"ok": False, "error": f"HTTP {e.code}"}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+def _extract_profile_args(args_json: str) -> tuple[str, str, str]:
+    try:
+        args = json.loads(args_json) if args_json else []
+        if isinstance(args, dict):
+            return (
+                str(args.get("username", "")),
+                str(args.get("provider", "chesscom")),
+                str(args.get("time_class", "bullet")),
+            )
+        return (
+            str(args[0]) if len(args) > 0 else "",
+            str(args[1]) if len(args) > 1 else "chesscom",
+            str(args[2]) if len(args) > 2 else "bullet",
+        )
+    except Exception:
+        return "", "chesscom", "bullet"
+
+
 def dispatch(method: str, args_json: str) -> str:
     if _API_INSTANCE is None:
         return json.dumps({"error": "Backend not initialized"}, ensure_ascii=False)
-    if method in ("sync_github_now", "rebuild_snapshots", "run_pipeline_async", "trigger_user_pipeline"):
+    if method in (
+        "sync_github_now",
+        "rebuild_snapshots",
+        "run_pipeline_async",
+        "trigger_user_pipeline",
+        "get_user_profile",
+        "set_user_profile",
+        "refresh_mobile_snapshot",
+    ):
         _log_sync(f"dispatch: {method}")
+
     if method == "sync_github_now":
         return json.dumps(sync_github_now(), ensure_ascii=False)
     if method == "rebuild_snapshots":
@@ -712,20 +869,24 @@ def dispatch(method: str, args_json: str) -> str:
         return json.dumps(set_github_token(tok), ensure_ascii=False)
     if method == "get_github_token_status":
         return json.dumps(get_github_token_status(), ensure_ascii=False)
+
+    if method == "get_user_profile":
+        return json.dumps(get_user_profile(), ensure_ascii=False)
+
+    if method == "set_user_profile":
+        username, provider, time_class = _extract_profile_args(args_json)
+        return json.dumps(set_user_profile(username, provider, time_class), ensure_ascii=False)
+
     if method == "trigger_user_pipeline":
-        try:
-            args = json.loads(args_json) if args_json else {}
-            if isinstance(args, dict):
-                username = str(args.get("username", ""))
-                provider = str(args.get("provider", "chesscom"))
-                time_class = str(args.get("time_class", "bullet"))
-            else:
-                username = str(args[0]) if len(args) > 0 else ""
-                provider = str(args[1]) if len(args) > 1 else "chesscom"
-                time_class = str(args[2]) if len(args) > 2 else "bullet"
-        except Exception:
-            username, provider, time_class = "", "chesscom", "bullet"
+        username, provider, time_class = _extract_profile_args(args_json)
         return trigger_user_pipeline(username, provider, time_class)
+
+    if method == "refresh_mobile_snapshot":
+        username, provider, time_class = _extract_profile_args(args_json)
+        return json.dumps(
+            refresh_mobile_snapshot(username, provider, time_class),
+            ensure_ascii=False,
+        )
 
     try:
         args = json.loads(args_json) if args_json else []
